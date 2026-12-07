@@ -119,6 +119,13 @@ extern const int s_defaultMap[ARMSX2_GAMEPAD_MAPPING_COUNT];
 // Gamepad helpers.
 void ARMSX2RefreshIOSGamepads();
 unsigned int ARMSX2PadSlotForGamepadIndex(unsigned int gamepad_index);
+// Which PS2 port the virtual (touch) pad plays as: 0 = Player 1, 1 = Player 2.
+// Fixed at boot by ARMSX2ApplyIOSMultitapConfig, like Android's touch player.
+unsigned int ARMSX2TouchPadPort();
+// Unified slot of the touch pad's main slot (equals the port for main slots).
+unsigned int ARMSX2TouchPadUnifiedSlot();
+// True when physical controllers swap the two normal ports (never multitap).
+bool ARMSX2SwapControllerPorts();
 void ARMSX2ApplyPendingGamepadRumble(unsigned int gamepad_index);
 struct PadBase;
 void ARMSX2ApplyIOSGamepadInput(unsigned int gamepad_index, struct SDL_Gamepad* gamepad,

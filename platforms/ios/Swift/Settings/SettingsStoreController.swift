@@ -158,6 +158,8 @@ extension SettingsStore {
             return overrides
         }
         var controllerMultitapMode: Int = 0 { didSet { commit(Self._controllerMultitapModeConfig, controllerMultitapMode) } }
+        var touchPadPlayer: Int = 0 { didSet { commit(Self._touchPadPlayerConfig, touchPadPlayer) } }
+        var swapControllerPorts: Bool = false { didSet { commit(Self._swapControllerPortsConfig, swapControllerPorts) } }
         var controllerMacroQuickMenu = ControllerMacroAction.quickMenu.defaultBinding {
             didSet { commit(Self._controllerMacroQuickMenuConfig, controllerMacroQuickMenu) }
         }
@@ -210,6 +212,8 @@ extension SettingsStore {
             invertRightStickX = Self._invertRightStickXConfig.load()
             invertRightStickY = Self._invertRightStickYConfig.load()
             controllerMultitapMode = Self._controllerMultitapModeConfig.load()
+            touchPadPlayer = Self._touchPadPlayerConfig.load()
+            swapControllerPorts = Self._swapControllerPortsConfig.load()
             if !Self._controllerMacroQuickMenuSelectPauseMigration.load() {
                 if Self._controllerMacroQuickMenuConfig.load() == ControllerMacroBinding(first: .l3, second: .r3) {
                     Self._controllerMacroQuickMenuConfig.write(ControllerMacroAction.quickMenu.defaultBinding)

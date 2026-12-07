@@ -19,7 +19,9 @@
 @implementation ARMSX2Bridge (Input)
 
 + (void)setPadButton:(ARMSX2PadButton)button pressed:(BOOL)pressed {
-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
+    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
+    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
+    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
     if (!pad) return;
 
     static const u32 buttonMap[] = {
@@ -52,7 +54,9 @@
 }
 
 + (void)setLeftStickX:(float)x Y:(float)y {
-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
+    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
+    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
+    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
     if (!pad) return;
     // Convert axis (-1..+1) to individual direction values (0..1)
     const float right = x > 0 ? x : 0.0f;
@@ -70,7 +74,9 @@
 }
 
 + (void)setRightStickX:(float)x Y:(float)y {
-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
+    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
+    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
+    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
     if (!pad) return;
     const float right = x > 0 ? x : 0.0f;
     const float left = x < 0 ? -x : 0.0f;

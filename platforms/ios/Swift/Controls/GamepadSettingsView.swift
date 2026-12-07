@@ -642,6 +642,7 @@ struct ControllerMacrosSettingsView: View {
 struct LocalMultiplayerSettingsView: View {
     static let controllerTargetOrder = [
         "settings.local-multiplayer.multitap-mode",
+        "settings.local-multiplayer.swap-ports",
     ]
 
     @State private var settings = SettingsStore.shared
@@ -678,6 +679,19 @@ struct LocalMultiplayerSettingsView: View {
             Section(settings.localized("Controller Mapping")) {
                 Text(settings.localized("Disabled maps controllers 1-2 to normal PS2 ports. Port 1 Multitap maps controllers 1-4 to 1A/1B/1C/1D. Port 2 Multitap keeps controller 1 on Port 1 and maps controllers 2-4 to Port 2 multitap slots."))
                     .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle(settings.localized("Swap Player 1 and Player 2 Controllers"), isOn: Bindable(settings.controller).swapControllerPorts)
+                    .controllerAccessibilityToggleTarget(
+                        id: "settings.local-multiplayer.swap-ports",
+                        label: settings.localized("Swap Player 1 and Player 2 Controllers"),
+                        isOn: Bindable(settings.controller).swapControllerPorts)
+                Text(settings.localized("Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text(settings.localized("Player Ports"))
             }
         }
         .controllerAccessibilityTargetOrder(Self.controllerTargetOrder)

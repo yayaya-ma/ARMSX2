@@ -1948,6 +1948,17 @@
         }
       }
     },
+    "Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1台目のコントローラーを2P、2台目を1Pにします。コントローラー1台でも2P側でプレイできます。通常ポートのみに適用され、マルチタップのスロットには適用されません。変更後はゲームを再起動してください。"
+          }
+        }
+      }
+    },
     "Menu" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2534,6 +2545,39 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "照片(可选)"
+          }
+        }
+      }
+    },
+    "Player 1" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1P"
+          }
+        }
+      }
+    },
+    "Player 2" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "2P"
+          }
+        }
+      }
+    },
+    "Player Ports" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プレイヤーポート"
           }
         }
       }
@@ -3423,6 +3467,17 @@
         }
       }
     },
+    "Swap Player 1 and Player 2 Controllers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1Pと2Pのコントローラーを入れ替える"
+          }
+        }
+      }
+    },
     "Tap a session to report it. The last 10 launches are kept." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3836,6 +3891,17 @@
         }
       }
     },
+    "Virtual Pad Plays As" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仮想パッドのプレイヤー"
+          }
+        }
+      }
+    },
     "What happened" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3950,6 +4016,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在哪里"
+          }
+        }
+      }
+    },
+    "Which player the on-screen controls are. Player 2 lets one person play on a controller and another on the touch screen, or play games on the Player 2 side. Restart the game to apply." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画面上のコントローラーがどちらのプレイヤーになるかを選びます。2Pにすると、コントローラーの人とタッチ画面の人で対戦したり、2P側でゲームをプレイしたりできます。変更後はゲームを再起動してください。"
           }
         }
       }

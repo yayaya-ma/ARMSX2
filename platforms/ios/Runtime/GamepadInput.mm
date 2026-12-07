@@ -38,6 +38,14 @@ static std::atomic<u32> s_loggedIgnoredPadRumbleCount{0};
 bool s_loggedMultitapRestartNeeded = false;
 // Cached, since the core reaches the multitap read while it holds the settings lock.
 static std::atomic<int> s_iosMultitapMode{0};
+// Touch pad player setting (0 = Player 1, 1 = Player 2) and the physical
+// controller port swap, cached from settings in ARMSX2ApplyIOSMultitapConfig.
+// s_touchPadPort is the boot-fixed port the virtual pad actually writes to:
+// it only becomes 1 after Port 2 has been plugged in below, mirroring
+// Android's TouchControls.playerPort handling.
+static std::atomic<int> s_touchPadPlayer{0};
+static std::atomic<bool> s_swapControllerPorts{false};
+static std::atomic<u32> s_touchPadPort{0};
 std::atomic<u8> s_nativeGamepadDpadMask[ARMSX2_MAX_IOS_GAMEPADS];
 std::atomic<u8> s_nativeGamepadDpadLatchedMask[ARMSX2_MAX_IOS_GAMEPADS];
 std::atomic<u8> s_nativeGamepadAnyDpadMask{0};
@@ -519,6 +527,32 @@ static bool ARMSX2IOSMapsPort2Multitap(ARMSX2IOSMultitapMode mode)
     return ARMSX2IOSMultitapUsesPort2(mode);
 }
 
+// The port swap exchanges the two normal PS2 ports only. In a multitap
+// mapping the slots keep their multitap meaning, so a 1B pad never becomes
+// Port 2 by accident.
+static bool ARMSX2IOSSwapActive(ARMSX2IOSMultitapMode mode)
+{
+    return s_swapControllerPorts.load(std::memory_order_relaxed) &&
+        !ARMSX2IOSMapsPort1Multitap(mode) && !ARMSX2IOSMapsPort2Multitap(mode);
+}
+
+unsigned int ARMSX2TouchPadPort()
+{
+    return s_touchPadPort.load(std::memory_order_relaxed);
+}
+
+unsigned int ARMSX2TouchPadUnifiedSlot()
+{
+    // The touch pad always uses the main slot of its port, whose unified
+    // slot equals the port index (Pad1 = 0, Pad2 = 1).
+    return ARMSX2TouchPadPort();
+}
+
+bool ARMSX2SwapControllerPorts()
+{
+    return s_swapControllerPorts.load(std::memory_order_relaxed);
+}
+
 static void ARMSX2EnsureIOSPadType(u32 unified_slot)
 {
     if (!s_settings_interface || unified_slot >= Pad::NUM_CONTROLLER_PORTS)
@@ -546,6 +580,12 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
         return;
 
     s_iosMultitapMode.store(Host::GetBaseIntSettingValue("ARMSX2iOS/Gamepad", "MultitapMode", 0), std::memory_order_relaxed);
+    s_touchPadPlayer.store(Host::GetBaseIntSettingValue("ARMSX2iOS/Gamepad", "TouchPadPlayer", 0), std::memory_order_relaxed);
+    s_swapControllerPorts.store(Host::GetBaseBoolSettingValue("ARMSX2iOS/Gamepad", "SwapControllerPorts", false), std::memory_order_relaxed);
+    // The touch pad starts on Player 1 and only moves to Player 2 once Port 2
+    // is plugged in below, so touch can never be aimed at a Port 2 pad that
+    // does not exist. Pad types are read at boot, never hot-plugged mid-game.
+    s_touchPadPort.store(0, std::memory_order_relaxed);
     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
     const u32 detected = ARMSX2DetectedSDLGamepadCount();
     const bool port1 = ARMSX2IOSMultitapUsesPort1(mode, detected);
@@ -556,6 +596,9 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
     EmuConfig.Pad.MultitapPort0_Enabled = port1;
     EmuConfig.Pad.MultitapPort1_Enabled = port2;
     s_loggedMultitapRestartNeeded = false;
+
+    const bool touch_is_p2 = s_touchPadPlayer.load(std::memory_order_relaxed) == 1;
+    const bool swap_active = ARMSX2IOSSwapActive(mode);
 
     for (u32 controller = 0; controller < std::min<u32>(detected, ARMSX2_MAX_IOS_GAMEPADS); controller++) {
         u32 unified_slot = controller;
@@ -570,9 +613,19 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
         ARMSX2EnsureIOSPadType(unified_slot);
     }
 
+    // A touch pad on Player 2, or a single swapped controller, needs Port 2
+    // plugged in even when no second controller was detected.
+    if (touch_is_p2 || swap_active) {
+        ARMSX2EnsureIOSPadType(0);
+        ARMSX2EnsureIOSPadType(1);
+    }
+    if (touch_is_p2)
+        s_touchPadPort.store(1, std::memory_order_relaxed);
+
     Host::CommitBaseSettingChanges();
-    Console.WriteLn("[ARMSX2 iOS Gamepad] Multitap mode=%s detected=%u port1=%d port2=%d reason=%s",
-        ARMSX2IOSMultitapModeName(mode), detected, port1 ? 1 : 0, port2 ? 1 : 0, reason ? reason : "unknown");
+    Console.WriteLn("[ARMSX2 iOS Gamepad] Multitap mode=%s detected=%u port1=%d port2=%d touchPlayer=%u swap=%d reason=%s",
+        ARMSX2IOSMultitapModeName(mode), detected, port1 ? 1 : 0, port2 ? 1 : 0,
+        ARMSX2TouchPadPort() + 1, swap_active ? 1 : 0, reason ? reason : "unknown");
 }
 
 u32 ARMSX2ConnectedGamepadCount()
@@ -588,40 +641,45 @@ u32 ARMSX2ConnectedGamepadCount()
 
 unsigned int ARMSX2PadSlotForGamepadIndex(unsigned int gamepad_index)
 {
-    if (gamepad_index == 0)
-        return 0;
-
     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
 
-    // Two controllers should behave like normal PS2 ports 1/2. Three or four
-    // controllers default to Port 1 multitap, which maps to 1A/1B/1C/1D.
-    if (ARMSX2IOSMapsPort1Multitap(mode))
-        return gamepad_index + 1;
-
-    // Port 2 multitap is an escape hatch for games that look there instead:
-    // controller 2 remains 2A, controller 3/4 become 2B/2C.
-    if (ARMSX2IOSMapsPort2Multitap(mode)) {
-        if (gamepad_index == 1)
-            return 1;
-        return gamepad_index + 3;
+    unsigned int slot;
+    if (gamepad_index == 0) {
+        slot = 0;
+    } else if (ARMSX2IOSMapsPort1Multitap(mode)) {
+        // Two controllers should behave like normal PS2 ports 1/2. Three or four
+        // controllers default to Port 1 multitap, which maps to 1A/1B/1C/1D.
+        slot = gamepad_index + 1;
+    } else if (ARMSX2IOSMapsPort2Multitap(mode)) {
+        // Port 2 multitap is an escape hatch for games that look there instead:
+        // controller 2 remains 2A, controller 3/4 become 2B/2C.
+        slot = (gamepad_index == 1) ? 1 : gamepad_index + 3;
+    } else {
+        slot = (gamepad_index <= 1) ? gamepad_index : 0xffffffffu;
     }
 
-    return (gamepad_index <= 1) ? gamepad_index : 0xffffffffu;
+    // Swap exchanges the two normal ports, so one controller can play on the
+    // Player 2 side. Multitap slots are never swapped (see ARMSX2IOSSwapActive).
+    if (slot <= 1 && ARMSX2IOSSwapActive(mode))
+        slot = 1 - slot;
+
+    return slot;
 }
 
 static int ARMSX2GamepadIndexForPadSlot(u32 pad_index)
 {
-    if (pad_index == 0)
-        return 0;
-
     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
     if (ARMSX2IOSMapsPort1Multitap(mode)) {
+        if (pad_index == 0)
+            return 0;
         if (pad_index >= 2 && pad_index <= 4)
             return static_cast<int>(pad_index - 1);
         return -1;
     }
 
     if (ARMSX2IOSMapsPort2Multitap(mode)) {
+        if (pad_index == 0)
+            return 0;
         if (pad_index == 1)
             return 1;
         if (pad_index >= 5 && pad_index <= 6)
@@ -629,7 +687,9 @@ static int ARMSX2GamepadIndexForPadSlot(u32 pad_index)
         return -1;
     }
 
-    return (pad_index == 1) ? 1 : -1;
+    if (pad_index <= 1)
+        return ARMSX2IOSSwapActive(mode) ? static_cast<int>(1 - pad_index) : static_cast<int>(pad_index);
+    return -1;
 }
 
 extern "C" void ARMSX2_iOSUpdatePadVibration(u32 pad_index, float large_intensity, float small_intensity)

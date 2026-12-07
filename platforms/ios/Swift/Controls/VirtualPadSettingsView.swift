@@ -78,6 +78,14 @@ struct VirtualPadSettingsView: View {
             }
 
             Section(settings.localized("Gameplay")) {
+                controllerPicker(settings.localized("Virtual Pad Plays As"), selection: Bindable(settings.controller).touchPadPlayer, options: [
+                    (0, settings.localized("Player 1")),
+                    (1, settings.localized("Player 2")),
+                ])
+                Text(settings.localized("Which player the on-screen controls are. Player 2 lets one person play on a controller and another on the touch screen, or play games on the Player 2 side. Restart the game to apply."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 controllerToggle(settings.localized("Hide Virtual Pad When Controller Is Connected"), isOn: Bindable(settings.controller).autoHideVirtualPadWhenControllerConnected)
                 Text(settings.localized("Automatically hides the on-screen controls while an external controller is connected."))
                     .font(.caption)

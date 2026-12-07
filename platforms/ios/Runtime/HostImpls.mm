@@ -287,7 +287,9 @@ namespace Host
             return;
         }
 
-        PadBase* pad = Pad::GetPad(0, 0);
+        // The simulator keyboard merges with the touch pad, so it follows
+        // the touch pad's player (Player 1 unless set to Player 2).
+        PadBase* pad = Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0);
         if (!pad) return;
 
 #if TARGET_OS_SIMULATOR
@@ -344,7 +346,10 @@ namespace Host
                 if (!gamepad_pad)
                     continue;
 
-                ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, gamepad_index == 0);
+                // Preserve touch-held buttons only on the pad the touch
+                // controls play as: with touch on Player 2, Player 1's
+                // controller is somebody else and must clear normally.
+                ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, pad_slot == ARMSX2TouchPadUnifiedSlot());
             }
         }
     }

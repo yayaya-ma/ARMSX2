@@ -625,12 +625,40 @@ struct GameScreenView: View {
         }
     }
 
+    /// Whether a connected controller plays as the same player as the touch
+    /// controls. Only that controller may auto-hide the virtual pad: with the
+    /// virtual pad on Player 2, a Player 1 controller is somebody else.
+    /// Mirrors ARMSX2PadSlotForGamepadIndex for the two normal ports.
+    private var controllerOnTouchPlayerConnected: Bool {
+        let count = GCController.controllers().count
+        guard count > 0 else { return false }
+        let touchIsP2 = settings.controller.touchPadPlayer == 1
+        switch settings.controller.controllerMultitapMode {
+        case 2, 4:
+            // Port 1 multitap: controller 1 is 1A, the rest are multitap
+            // slots, so no controller plays as Player 2.
+            return !touchIsP2
+        case 3:
+            // Port 2 multitap: controller 1 is Player 1, controller 2 is 2A.
+            return touchIsP2 ? count >= 2 : true
+        case 0 where count >= 3:
+            // Auto with 3+ controllers enables Port 1 multitap at boot.
+            return !touchIsP2
+        default:
+            let firstIsP2 = settings.controller.swapControllerPorts
+            if touchIsP2 {
+                return firstIsP2 || (count >= 2 && !firstIsP2)
+            }
+            return !firstIsP2 || (count >= 2 && firstIsP2)
+        }
+    }
+
     private var effectiveVirtualPadVisible: Bool {
         if session.isEmulationOnlyMode {
             return session.emulationOnlyPresentation.showsVirtualControls
         }
         return session.userVirtualPadVisible &&
-            (!settings.controller.autoHideVirtualPadWhenControllerConnected || !externalControllerConnected) &&
+            (!settings.controller.autoHideVirtualPadWhenControllerConnected || !controllerOnTouchPlayerConnected) &&
             overlay.overlayRoute != .pausedPresenting(.padLayout)
     }
 
@@ -679,6 +707,6 @@ struct GameScreenView: View {
     }
 
     private var virtualPadHiddenByController: Bool {
-        session.userVirtualPadVisible && settings.controller.autoHideVirtualPadWhenControllerConnected && externalControllerConnected
+        session.userVirtualPadVisible && settings.controller.autoHideVirtualPadWhenControllerConnected && controllerOnTouchPlayerConnected
     }
 }

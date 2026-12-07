@@ -142,6 +142,14 @@ extension SettingsStore.Controller {
         section: "ARMSX2iOS/Gamepad", key: "MultitapMode", default: 0,
         suppressible: false,
         codec: .int)
+    static let _touchPadPlayerConfig = Setting<Int>(
+        section: "ARMSX2iOS/Gamepad", key: "TouchPadPlayer", default: 0,
+        suppressible: false,
+        codec: .int)
+    static let _swapControllerPortsConfig = Setting<Bool>(
+        section: "ARMSX2iOS/Gamepad", key: "SwapControllerPorts", default: false,
+        suppressible: false,
+        codec: .bool)
     static let _controllerMacroQuickMenuConfig = Setting<ControllerMacroBinding>(
         section: "ARMSX2iOS/Gamepad", key: "MacroQuickMenu",
         default: ControllerMacroAction.quickMenu.defaultBinding,

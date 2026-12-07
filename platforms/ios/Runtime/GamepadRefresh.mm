@@ -58,7 +58,7 @@ void ARMSX2RefreshIOSGamepads()
             const u32 pad_slot = ARMSX2PadSlotForGamepadIndex(slot);
             const u32 pressure = PadDualshock2::Inputs::PAD_PRESSURE;
             if (PadBase* pad = pad_slot < Pad::NUM_CONTROLLER_PORTS ? Pad::GetPad(static_cast<u8>(pad_slot)) : nullptr;
-                pad && pad->GetRawInput(pressure) != 0 && !(pad_slot == 0 && g_touchPadState[pressure]))
+                pad && pad->GetRawInput(pressure) != 0 && !(pad_slot == ARMSX2TouchPadUnifiedSlot() && g_touchPadState[pressure]))
                 pad->Set(pressure, 0.0f);
             SDL_CloseGamepad(gamepad);
             s_gamepads[slot] = nullptr;
