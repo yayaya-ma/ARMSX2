@@ -38,6 +38,8 @@ struct PadEditorView: View {
     @State private var nameDraft = ""
     @State private var barFrame: CGRect = .zero
     @State private var padFrame: CGRect = .zero
+    /// The root geometry's screen size, kept so the appearance-time re-assert can read the latest.
+    @State private var rootScreen: CGSize = .zero
     @State private var panelSize: CGSize = .zero
     @State private var touchAreas = false
     private var preferences = PadEditorPreferences()
@@ -141,6 +143,13 @@ struct PadEditorView: View {
             .onChange(of: editing, initial: true) { _, slot in
                 editor.switchSlot(to: slot)
             }
+            .onChange(of: screen, initial: true) { _, latest in
+                rootScreen = latest
+                syncAreaToScreen(latest, editing: editing, windowSlot: windowSlot)
+            }
+            .onChange(of: editor.area) { _, _ in
+                syncAreaToScreen(screen, editing: editing, windowSlot: windowSlot)
+            }
         }
         .onAppear {
             controllerInput?.registerNavigationSession(
@@ -148,6 +157,15 @@ struct PadEditorView: View {
                 handler: { handle($0) }, entryHandler: { _ in true }
             )
             _ = controllerInput?.requestNavigationSessionEntry(preferLast: false, matchingScopePrefix: "pad.editor")
+            // One deferred re-assert, in case the canvas's stale first area report lands after
+            // every onChange above has already run and nothing changes again afterwards.
+            DispatchQueue.main.async {
+                let size = rootScreen == .zero
+                    ? UIApplication.shared.appWindowScene?.coordinateSpace.bounds.size ?? .zero
+                    : rootScreen
+                guard pickedSlot == nil, editor.slot.isLandscape else { return }
+                forceAreaSize(size)
+            }
         }
         .onDisappear {
             controllerInput?.unregisterNavigationSession(id: controllerSession)
@@ -159,8 +177,6 @@ struct PadEditorView: View {
         .onChange(of: panelFocused) { _, focused in
             if focused { _ = controllerInput?.requestNavigationSessionEntry(preferLast: false, matchingScopePrefix: "pad.editor.panel") }
         }
-        .onChange(of: padFrame) { _, _ in syncAreaToPadFrame() }
-        .onChange(of: editor.area) { _, _ in syncAreaToPadFrame() }
         // A sheet's swipe-down would skip the question Cancel asks.
         .interactiveDismissDisabled(editor.isDirty)
         .onChange(of: preferences.snap, initial: true) { editor.snapEnabled = preferences.snap }
@@ -313,17 +329,27 @@ struct PadEditorView: View {
         pad.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rootSpace)) } action: { padFrame = $0 }
     }
 
-    /// Keeps the stored area the size of the pad on screen. The area is written from the canvas's
-    /// first report, and a transient pass at presentation can leave it smaller than the pad, with
-    /// no later report correcting it: the pad itself is drawn full size from its own geometry,
-    /// but the pieces are laid out in the stored area, so they crowd into the middle of the
-    /// screen and can only be dragged inside it until a rotation measures the pad again. The
-    /// measured frame follows the pad continuously, so wherever the two disagree the frame
-    /// wins. A scaled preview reports its own area and is left to it.
-    private func syncAreaToPadFrame() {
-        guard padFrame != .zero, editor.area.scale == 1,
-              editor.area.size.width > 0, editor.area.size.height > 0 else { return }
-        let size = padFrame.size
+    /// Keeps the stored area the size of the screen while the full-screen landscape canvas is up.
+    /// The area is written only by the canvas's own geometry report, and a stale first report at
+    /// presentation can stick: nothing in the canvas changes afterwards, so no later report
+    /// corrects it, while the pad itself is drawn from a separate geometry and looks right. The
+    /// pieces are laid out in the stored area, so they crowd into the middle of the screen and
+    /// can only be dragged inside it until a rotation measures the canvas again. An earlier fix
+    /// compared the area with the measured frame of that same canvas, but the frame and the area
+    /// come from the same report, so the two agreed on the stale size and nothing fired. The root
+    /// geometry is measured independently — the bar, the backdrop and the slot are all laid out
+    /// from it correctly — so it is the reference here: it is also the size a correct canvas
+    /// report contains, which is why rotating the device repairs the editor. A preview of
+    /// another slot and the portrait deck keep the canvas's own report.
+    private func syncAreaToScreen(_ screen: CGSize, editing: PadEditorSlot, windowSlot: PadEditorSlot) {
+        guard editing == windowSlot, windowSlot.isLandscape else { return }
+        forceAreaSize(screen)
+    }
+
+    /// Writes `size` into the stored area, unless the two already agree. A scaled canvas (an
+    /// orientation preview) reports its own area and is left to it.
+    private func forceAreaSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, editor.area.scale == 1 else { return }
         guard abs(size.width - editor.area.size.width) > 1
                 || abs(size.height - editor.area.size.height) > 1 else { return }
         editor.area.size = size
