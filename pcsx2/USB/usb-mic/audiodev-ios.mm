@@ -108,7 +108,7 @@ namespace usb_mic
 
 								 __block BOOL supplied = NO;
 								 AVAudioConverterInputBlock input_block = ^AVAudioBuffer* _Nullable(
-									 AVAudioPacketCount in_number_of_packets, AVAudioStatus* out_status) {
+									 AVAudioPacketCount in_number_of_packets, AVAudioConverterInputStatus* out_status) {
 									 if (supplied)
 									 {
 										 // NoDataNow, not EndOfStream: the tap delivers more
@@ -144,8 +144,8 @@ namespace usb_mic
 				return false;
 			}
 
-			mEngine = (__bridge_retained void*)engine;
-			mConverter = (__bridge_retained void*)converter;
+			mEngine = (__bridge void*)engine;
+			mConverter = (__bridge void*)converter;
 			mRunning = true;
 			Console.WriteLn("(audiodev_ios) Capturing '%s' at %u Hz (%u ch) from a %.0f Hz route.",
 				mDeviceName.c_str(), mSampleRate, mChannels, hw_format.sampleRate);
