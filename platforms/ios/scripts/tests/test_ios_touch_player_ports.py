@@ -60,7 +60,7 @@ class TouchRoutingFollowsTouchPlayer(unittest.TestCase):
     def test_bridge_writes_to_touch_port(self):
         bridge = without_comments(read(RUNTIME_DIR.parent / "Bridge" / "ARMSX2Bridge+Input.mm"))
         self.assertNotIn("Pad::GetPad(0, 0)", bridge)
-        self.assertEqual(bridge.count("ARMSX2TouchPadPort()"), 3)
+        self.assertEqual(bridge.count("ARMSX2TouchPadPort()"), 6)
 
     def test_physical_input_preserves_touch_on_its_own_pad(self):
         host = without_comments(read(RUNTIME_DIR / "HostImpls.mm"))
