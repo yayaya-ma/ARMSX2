@@ -247,6 +247,13 @@ typedef void (^ARMSX2RetroAchievementsCompletion)(BOOL success, NSString * _Nonn
 + (void)applyGraphicsSettingsNow;
 + (void)flushINISettings;
 
+// Emulated USB device selection (port 0 = USB1, 1 = USB2) by core type name,
+// e.g. "seamic" for the SEGA Seamic. setUSBDevice also seeds the device's
+// follow-up settings and, for the Seamic, asks for microphone permission.
++ (void)setUSBDevice:(nonnull NSString *)type forPort:(NSInteger)port;
++ (void)applyUSBDeviceSettingsForPort:(NSInteger)port;
++ (void)requestMicrophonePermission;
+
 // What the running game is actually using for each upscaling hack, keyed by INI key.
 // Each entry has "effective", "reason" (ARMSX2GraphicsHackReason) and "pinned". The
 // masks and the GameDB sit between the INI and the renderer, so this is the only way

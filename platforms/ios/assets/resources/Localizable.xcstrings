@@ -8416,6 +8416,17 @@
         }
       }
     },
+    "Connects a virtual SEGA Seamic microphone controller to USB port 1, which Seaman and Seaman 2 require. The pad and touch controls drive its buttons, and the iPad microphone provides its voice input. Restart the game to apply." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "シーマンとシーマン2で必要なマイク付きコントローラー「シーマイク」を、USBポート1に仮想的に接続します。ボタン操作はパッドとタッチコントロールで、声はiPadのマイクで入力します。変更後はゲームを再起動してください。"
+          }
+        }
+      }
+    },
     "Contrast" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -24943,6 +24954,17 @@
         }
       }
     },
+    "SEGA Seamic" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "セガ シーマイク"
+          }
+        }
+      }
+    },
     "Saturation" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -30673,6 +30695,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "电视/CRT 着色器"
+          }
+        }
+      }
+    },
+    "USB Port 1 Device" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USBポート1のデバイス"
           }
         }
       }

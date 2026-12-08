@@ -12,9 +12,81 @@
 
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadDualshock2.h"
+#include "Config.h"
+#include "USB/USB.h"
 #include "VMManager.h"
 
 #include "IOSRuntime.h"
+
+namespace
+{
+    // GenericInputBinding -> DualShock 2 input. Buttons report a pressure byte
+    // (0-255); stick directions report an effective 0..1 float.
+    u32 ARMSX2DS2InputForGeneric(GenericInputBinding generic, bool* is_stick)
+    {
+        *is_stick = false;
+        using In = PadDualshock2::Inputs;
+        switch (generic)
+        {
+            case GenericInputBinding::DPadUp: return In::PAD_UP;
+            case GenericInputBinding::DPadDown: return In::PAD_DOWN;
+            case GenericInputBinding::DPadLeft: return In::PAD_LEFT;
+            case GenericInputBinding::DPadRight: return In::PAD_RIGHT;
+            case GenericInputBinding::Cross: return In::PAD_CROSS;
+            case GenericInputBinding::Circle: return In::PAD_CIRCLE;
+            case GenericInputBinding::Square: return In::PAD_SQUARE;
+            case GenericInputBinding::Triangle: return In::PAD_TRIANGLE;
+            case GenericInputBinding::Select: return In::PAD_SELECT;
+            case GenericInputBinding::Start: return In::PAD_START;
+            case GenericInputBinding::L1: return In::PAD_L1;
+            case GenericInputBinding::L2: return In::PAD_L2;
+            case GenericInputBinding::R1: return In::PAD_R1;
+            case GenericInputBinding::R2: return In::PAD_R2;
+            case GenericInputBinding::L3: return In::PAD_L3;
+            case GenericInputBinding::R3: return In::PAD_R3;
+            case GenericInputBinding::LeftStickUp: *is_stick = true; return In::PAD_L_UP;
+            case GenericInputBinding::LeftStickDown: *is_stick = true; return In::PAD_L_DOWN;
+            case GenericInputBinding::LeftStickLeft: *is_stick = true; return In::PAD_L_LEFT;
+            case GenericInputBinding::LeftStickRight: *is_stick = true; return In::PAD_L_RIGHT;
+            case GenericInputBinding::RightStickUp: *is_stick = true; return In::PAD_R_UP;
+            case GenericInputBinding::RightStickDown: *is_stick = true; return In::PAD_R_DOWN;
+            case GenericInputBinding::RightStickLeft: *is_stick = true; return In::PAD_R_LEFT;
+            case GenericInputBinding::RightStickRight: *is_stick = true; return In::PAD_R_RIGHT;
+            default: return static_cast<u32>(-1);
+        }
+    }
+} // namespace
+
+// Mirrors a pad's current state onto the USB device attached to the same
+// port, the iOS counterpart of Android's "USB device <- pad bridge"
+// (native-lib.cpp). iOS has no InputManager bindings for USB devices to
+// consume, so an attached device would otherwise never see a button press.
+// The bridge is stateless: the attached device's own Bindings() say which
+// generic input each bind wants, so any device with generic mappings (the
+// SEGA Seamic above all) is driven by the pad the player already uses, and
+// with nothing attached GetDeviceBindings() is empty and this is a no-op.
+void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad)
+{
+    if (!pad || port >= USB::NUM_PORTS || !VMManager::HasValidVM())
+        return;
+
+    for (const InputBindingInfo& bi : USB::GetDeviceBindings(port))
+    {
+        if (bi.generic_mapping == GenericInputBinding::Unknown)
+            continue;
+        if (bi.bind_type != InputBindingInfo::Type::Button &&
+            bi.bind_type != InputBindingInfo::Type::HalfAxis)
+            continue;
+
+        bool is_stick = false;
+        const u32 input = ARMSX2DS2InputForGeneric(bi.generic_mapping, &is_stick);
+        if (input == static_cast<u32>(-1))
+            continue;
+
+        const float value = is_stick ? pad->GetEffectiveInput(input) : (pad->GetRawInput(input) / 255.0f);
+        USB::SetDeviceBindValue(port, bi.bind_index, value);
+    }
+}
 
 @implementation ARMSX2Bridge (Input)
 
@@ -51,6 +123,10 @@
         // Update touch state so PumpMessagesOnCPUThread doesn't override
         if (idx < 64) g_touchPadState[idx] = pressed;
     }
+
+    // An attached USB device (e.g. the Seamic) reads its buttons from the
+    // same pad state; forward the press it just landed.
+    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
 }
 
 + (void)setLeftStickX:(float)x Y:(float)y {
@@ -71,6 +147,7 @@
     g_touchPadState[PadDualshock2::Inputs::PAD_L_LEFT] = left > 0.01f;
     g_touchPadState[PadDualshock2::Inputs::PAD_L_DOWN] = down > 0.01f;
     g_touchPadState[PadDualshock2::Inputs::PAD_L_UP] = up > 0.01f;
+    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
 }
 
 + (void)setRightStickX:(float)x Y:(float)y {
@@ -90,6 +167,7 @@
     g_touchPadState[PadDualshock2::Inputs::PAD_R_LEFT] = left > 0.01f;
     g_touchPadState[PadDualshock2::Inputs::PAD_R_DOWN] = down > 0.01f;
     g_touchPadState[PadDualshock2::Inputs::PAD_R_UP] = up > 0.01f;
+    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
 }
 
 + (void)configureControllerMacroInputMask:(uint32_t)inputMask

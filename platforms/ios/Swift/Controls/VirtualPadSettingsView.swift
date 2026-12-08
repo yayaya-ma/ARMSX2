@@ -86,6 +86,14 @@ struct VirtualPadSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                controllerPicker(settings.localized("USB Port 1 Device"), selection: Bindable(settings.controller).usbPort1Device, options: [
+                    ("None", settings.localized("None")),
+                    ("seamic", settings.localized("SEGA Seamic")),
+                ])
+                Text(settings.localized("Connects a virtual SEGA Seamic microphone controller to USB port 1, which Seaman and Seaman 2 require. The pad and touch controls drive its buttons, and the iPad microphone provides its voice input. Restart the game to apply."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 controllerToggle(settings.localized("Hide Virtual Pad When Controller Is Connected"), isOn: Bindable(settings.controller).autoHideVirtualPadWhenControllerConnected)
                 Text(settings.localized("Automatically hides the on-screen controls while an external controller is connected."))
                     .font(.caption)

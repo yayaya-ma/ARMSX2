@@ -146,6 +146,13 @@ extension SettingsStore.Controller {
         section: "ARMSX2iOS/Gamepad", key: "TouchPadPlayer", default: 0,
         suppressible: false,
         codec: .int)
+    // The core's own USB device key, not an ARMSX2iOS one: USB1/Type is what
+    // Pcsx2Config reads at boot. Written through the bridge (see the property),
+    // this config only carries the load and the default.
+    static let _usbPort1DeviceConfig = Setting<String>(
+        section: "USB1", key: "Type", default: "None",
+        suppressible: false,
+        codec: .string)
     static let _swapControllerPortsConfig = Setting<Bool>(
         section: "ARMSX2iOS/Gamepad", key: "SwapControllerPorts", default: false,
         suppressible: false,

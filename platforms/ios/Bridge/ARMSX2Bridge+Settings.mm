@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #import "ARMSX2BridgeInternal.h"
+#import <AVFoundation/AVFoundation.h>
 
 #include "Config.h"
+#include "USB/USB.h"
 #include "VMManager.h"
+#include "common/Console.h"
 #include "GameDatabase.h"
 #include "pcsx2/MTGS.h"
 #include "pcsx2/Host.h"
@@ -424,6 +427,60 @@ extern "C" void ARMSX2_CaptureGraphicsHackState(void)
 + (void)flushINISettings
 {
     ARMSX2FlushINISave();
+}
+
+// Sets the emulated USB device attached to a port (0 = USB1, 1 = USB2) by core
+// type name ("seamic", "None", ...), through the same USB::SetConfigDevice the
+// other frontends use, then applies the per-device follow-up below. Takes
+// effect at the next boot; most games only look for USB devices while booting.
++ (void)setUSBDevice:(nonnull NSString *)type forPort:(NSInteger)port
+{
+    if (!ARMSX2HasBaseSettings() || port < 0 || port >= USB::NUM_PORTS)
+        return;
+    const std::string typeName = type.UTF8String ? type.UTF8String : "None";
+    ARMSX2EditBaseSettings([&](SettingsInterface& si) {
+        USB::SetConfigDevice(si, static_cast<u32>(port), typeName.c_str());
+    });
+    [self applyUSBDeviceSettingsForPort:port];
+}
+
+// Follow-up for the device currently configured on a port. The Seamic embeds a
+// microphone whose input source the core reads from seamic_input_device_name;
+// with no name seeded, device creation used to fail outright (and on iOS would
+// have nothing to open anyway). Seed the AVAudioEngine backend's default
+// marker, the role "cubeb_default" plays for SingStar on Android, and ask for
+// record permission now, while the user is looking at the setting, instead of
+// mid-game when the mic stream first opens.
++ (void)applyUSBDeviceSettingsForPort:(NSInteger)port
+{
+    if (!ARMSX2HasBaseSettings() || port < 0 || port >= USB::NUM_PORTS)
+        return;
+    bool isSeamic = false;
+    ARMSX2EditBaseSettings([&](SettingsInterface& si) {
+        const u32 p = static_cast<u32>(port);
+        isSeamic = (USB::GetConfigDevice(si, p) == "seamic");
+        if (isSeamic && !USB::ConfigKeyExists(si, p, "seamic", "input_device_name"))
+            si.SetStringValue(USB::GetConfigSection(static_cast<int>(p)).c_str(),
+                "seamic_input_device_name", "ios_default");
+    });
+    Host::CommitBaseSettingChanges();
+    if (isSeamic)
+        [self requestMicrophonePermission];
+}
+
+// Asks for record permission; the answer only decides whether the Seamic's mic
+// hears the player or silence, so it is logged, not surfaced as an error.
++ (void)requestMicrophonePermission
+{
+    if (@available(iOS 17.0, *)) {
+        [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+            Console.WriteLn("[iOS] Microphone permission %s.", granted ? "granted" : "denied");
+        }];
+    } else {
+        [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
+            Console.WriteLn("[iOS] Microphone permission %s.", granted ? "granted" : "denied");
+        }];
+    }
 }
 
 @end

@@ -350,8 +350,16 @@ namespace Host
                 // controls play as: with touch on Player 2, Player 1's
                 // controller is somebody else and must clear normally.
                 ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, pad_slot == ARMSX2TouchPadUnifiedSlot());
+
+                // Physical pads reach an attached USB device (e.g. the Seamic)
+                // through the same mirror the touch setters feed.
+                ARMSX2MirrorPadToUSB(pad_slot, gamepad_pad);
             }
         }
+
+        // The touch pad (and the simulator keyboard merged into it above)
+        // reaches the USB device on its port the same way.
+        ARMSX2MirrorPadToUSB(ARMSX2TouchPadPort(), pad);
     }
     std::string TranslatePluralToString(const char*, const char* msg, const char*, int count)
     {

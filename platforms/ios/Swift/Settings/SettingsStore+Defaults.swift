@@ -281,6 +281,7 @@ extension SettingsStore {
         appLanguage = .system
         controller.controllerMultitapMode = 0
         controller.touchPadPlayer = 0
+        controller.usbPort1Device = "None"
         controller.swapControllerPorts = false
         controller.resetControllerMacros()
         autoOpenStikDebug = false

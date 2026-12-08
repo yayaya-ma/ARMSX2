@@ -1625,6 +1625,16 @@ if(ARMSX2_IOS)
 		list(APPEND pcsx2Sources
 			Apple/AppleEmbeddedStubs.cpp)
 	endif()
+	# The emulated USB microphones need a host audio *input* device. On iOS cubeb has
+	# no capture backend (its AudioUnit backend is disabled for embedded SDKs), so the
+	# usb-mic stack gets its own AVAudioEngine-backed AudioDevice next to cubeb's; the
+	# factory in usb-mic.cpp picks it via ARMSX2_USE_IOS_AUDIODEV. The app target
+	# already links AVFoundation, which is all this file needs.
+	list(APPEND pcsx2USBSources
+		USB/usb-mic/audiodev-ios.mm)
+	list(APPEND pcsx2USBHeaders
+		USB/usb-mic/audiodev-ios.h)
+	target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_USE_IOS_AUDIODEV)
 endif()
 
 # These ones benefit a lot from LTO

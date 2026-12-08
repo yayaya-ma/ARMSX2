@@ -130,6 +130,10 @@ void ARMSX2ApplyPendingGamepadRumble(unsigned int gamepad_index);
 struct PadBase;
 void ARMSX2ApplyIOSGamepadInput(unsigned int gamepad_index, struct SDL_Gamepad* gamepad,
                                 PadBase* pad, bool preserve_touch);
+// Forwards a pad's current state to the USB device attached to the same port
+// (the SEGA Seamic reads its buttons this way). No-op when nothing is attached.
+// Defined in ARMSX2Bridge+Input.mm.
+void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad);
 void ARMSX2InstallNativeGamepadDpadObserversOnMain();
 void ARMSX2ConfigureControllerMacroInput(u32 input_mask, u32 modifier_mask);
 void ARMSX2ConsumeControllerMacroInput(u32 input_mask);

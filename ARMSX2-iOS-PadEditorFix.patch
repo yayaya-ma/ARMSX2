@@ -1,0 +1,36 @@
+diff --git a/platforms/ios/Swift/Controls/PadEditorView.swift b/platforms/ios/Swift/Controls/PadEditorView.swift
+index 600dc05..db722e7 100644
+--- a/platforms/ios/Swift/Controls/PadEditorView.swift
++++ b/platforms/ios/Swift/Controls/PadEditorView.swift
+@@ -159,6 +159,8 @@ struct PadEditorView: View {
+         .onChange(of: panelFocused) { _, focused in
+             if focused { _ = controllerInput?.requestNavigationSessionEntry(preferLast: false, matchingScopePrefix: "pad.editor.panel") }
+         }
++        .onChange(of: padFrame) { _, _ in syncAreaToPadFrame() }
++        .onChange(of: editor.area) { _, _ in syncAreaToPadFrame() }
+         // A sheet's swipe-down would skip the question Cancel asks.
+         .interactiveDismissDisabled(editor.isDirty)
+         .onChange(of: preferences.snap, initial: true) { editor.snapEnabled = preferences.snap }
+@@ -311,6 +313,22 @@ struct PadEditorView: View {
+         pad.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rootSpace)) } action: { padFrame = $0 }
+     }
+ 
++    /// Keeps the stored area the size of the pad on screen. The area is written from the canvas's
++    /// first report, and a transient pass at presentation can leave it smaller than the pad, with
++    /// no later report correcting it: the pad itself is drawn full size from its own geometry,
++    /// but the pieces are laid out in the stored area, so they crowd into the middle of the
++    /// screen and can only be dragged inside it until a rotation measures the pad again. The
++    /// measured frame follows the pad continuously, so wherever the two disagree the frame
++    /// wins. A scaled preview reports its own area and is left to it.
++    private func syncAreaToPadFrame() {
++        guard padFrame != .zero, editor.area.scale == 1,
++              editor.area.size.width > 0, editor.area.size.height > 0 else { return }
++        let size = padFrame.size
++        guard abs(size.width - editor.area.size.width) > 1
++                || abs(size.height - editor.area.size.height) > 1 else { return }
++        editor.area.size = size
++    }
++
+     private func padArea(landscape: Bool, fit: PadPortraitFit?, largeLayout: Bool, scale: CGFloat = 1) -> some View {
+         GeometryReader { pad in
+             ZStack {

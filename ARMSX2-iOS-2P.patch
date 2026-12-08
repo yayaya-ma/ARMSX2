@@ -1,0 +1,661 @@
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+index ff0a51e..9b4b5a0 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+@@ -19,7 +19,9 @@
+ @implementation ARMSX2Bridge (Input)
+ 
+ + (void)setPadButton:(ARMSX2PadButton)button pressed:(BOOL)pressed {
+-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
++    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
++    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
++    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
+     if (!pad) return;
+ 
+     static const u32 buttonMap[] = {
+@@ -52,7 +54,9 @@
+ }
+ 
+ + (void)setLeftStickX:(float)x Y:(float)y {
+-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
++    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
++    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
++    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
+     if (!pad) return;
+     // Convert axis (-1..+1) to individual direction values (0..1)
+     const float right = x > 0 ? x : 0.0f;
+@@ -70,7 +74,9 @@
+ }
+ 
+ + (void)setRightStickX:(float)x Y:(float)y {
+-    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(0, 0));
++    // The virtual pad plays as Player 1, or Player 2 when Settings > Virtual
++    // Pad > Virtual Pad Plays As is set to Player 2 (fixed at boot).
++    auto* pad = static_cast<PadDualshock2*>(Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0));
+     if (!pad) return;
+     const float right = x > 0 ? x : 0.0f;
+     const float left = x < 0 ? -x : 0.0f;
+diff --git a/platforms/ios/Runtime/GamepadInput.mm b/platforms/ios/Runtime/GamepadInput.mm
+index fb310c5..9d0b704 100644
+--- a/platforms/ios/Runtime/GamepadInput.mm
++++ b/platforms/ios/Runtime/GamepadInput.mm
+@@ -38,6 +38,14 @@ static std::atomic<u32> s_loggedIgnoredPadRumbleCount{0};
+ bool s_loggedMultitapRestartNeeded = false;
+ // Cached, since the core reaches the multitap read while it holds the settings lock.
+ static std::atomic<int> s_iosMultitapMode{0};
++// Touch pad player setting (0 = Player 1, 1 = Player 2) and the physical
++// controller port swap, cached from settings in ARMSX2ApplyIOSMultitapConfig.
++// s_touchPadPort is the boot-fixed port the virtual pad actually writes to:
++// it only becomes 1 after Port 2 has been plugged in below, mirroring
++// Android's TouchControls.playerPort handling.
++static std::atomic<int> s_touchPadPlayer{0};
++static std::atomic<bool> s_swapControllerPorts{false};
++static std::atomic<u32> s_touchPadPort{0};
+ std::atomic<u8> s_nativeGamepadDpadMask[ARMSX2_MAX_IOS_GAMEPADS];
+ std::atomic<u8> s_nativeGamepadDpadLatchedMask[ARMSX2_MAX_IOS_GAMEPADS];
+ std::atomic<u8> s_nativeGamepadAnyDpadMask{0};
+@@ -519,6 +527,32 @@ static bool ARMSX2IOSMapsPort2Multitap(ARMSX2IOSMultitapMode mode)
+     return ARMSX2IOSMultitapUsesPort2(mode);
+ }
+ 
++// The port swap exchanges the two normal PS2 ports only. In a multitap
++// mapping the slots keep their multitap meaning, so a 1B pad never becomes
++// Port 2 by accident.
++static bool ARMSX2IOSSwapActive(ARMSX2IOSMultitapMode mode)
++{
++    return s_swapControllerPorts.load(std::memory_order_relaxed) &&
++        !ARMSX2IOSMapsPort1Multitap(mode) && !ARMSX2IOSMapsPort2Multitap(mode);
++}
++
++unsigned int ARMSX2TouchPadPort()
++{
++    return s_touchPadPort.load(std::memory_order_relaxed);
++}
++
++unsigned int ARMSX2TouchPadUnifiedSlot()
++{
++    // The touch pad always uses the main slot of its port, whose unified
++    // slot equals the port index (Pad1 = 0, Pad2 = 1).
++    return ARMSX2TouchPadPort();
++}
++
++bool ARMSX2SwapControllerPorts()
++{
++    return s_swapControllerPorts.load(std::memory_order_relaxed);
++}
++
+ static void ARMSX2EnsureIOSPadType(u32 unified_slot)
+ {
+     if (!s_settings_interface || unified_slot >= Pad::NUM_CONTROLLER_PORTS)
+@@ -546,6 +580,12 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
+         return;
+ 
+     s_iosMultitapMode.store(Host::GetBaseIntSettingValue("ARMSX2iOS/Gamepad", "MultitapMode", 0), std::memory_order_relaxed);
++    s_touchPadPlayer.store(Host::GetBaseIntSettingValue("ARMSX2iOS/Gamepad", "TouchPadPlayer", 0), std::memory_order_relaxed);
++    s_swapControllerPorts.store(Host::GetBaseBoolSettingValue("ARMSX2iOS/Gamepad", "SwapControllerPorts", false), std::memory_order_relaxed);
++    // The touch pad starts on Player 1 and only moves to Player 2 once Port 2
++    // is plugged in below, so touch can never be aimed at a Port 2 pad that
++    // does not exist. Pad types are read at boot, never hot-plugged mid-game.
++    s_touchPadPort.store(0, std::memory_order_relaxed);
+     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
+     const u32 detected = ARMSX2DetectedSDLGamepadCount();
+     const bool port1 = ARMSX2IOSMultitapUsesPort1(mode, detected);
+@@ -557,6 +597,9 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
+     EmuConfig.Pad.MultitapPort1_Enabled = port2;
+     s_loggedMultitapRestartNeeded = false;
+ 
++    const bool touch_is_p2 = s_touchPadPlayer.load(std::memory_order_relaxed) == 1;
++    const bool swap_active = ARMSX2IOSSwapActive(mode);
++
+     for (u32 controller = 0; controller < std::min<u32>(detected, ARMSX2_MAX_IOS_GAMEPADS); controller++) {
+         u32 unified_slot = controller;
+         if (port1) {
+@@ -570,9 +613,19 @@ void ARMSX2ApplyIOSMultitapConfig(const char* reason)
+         ARMSX2EnsureIOSPadType(unified_slot);
+     }
+ 
++    // A touch pad on Player 2, or a single swapped controller, needs Port 2
++    // plugged in even when no second controller was detected.
++    if (touch_is_p2 || swap_active) {
++        ARMSX2EnsureIOSPadType(0);
++        ARMSX2EnsureIOSPadType(1);
++    }
++    if (touch_is_p2)
++        s_touchPadPort.store(1, std::memory_order_relaxed);
++
+     Host::CommitBaseSettingChanges();
+-    Console.WriteLn("[ARMSX2 iOS Gamepad] Multitap mode=%s detected=%u port1=%d port2=%d reason=%s",
+-        ARMSX2IOSMultitapModeName(mode), detected, port1 ? 1 : 0, port2 ? 1 : 0, reason ? reason : "unknown");
++    Console.WriteLn("[ARMSX2 iOS Gamepad] Multitap mode=%s detected=%u port1=%d port2=%d touchPlayer=%u swap=%d reason=%s",
++        ARMSX2IOSMultitapModeName(mode), detected, port1 ? 1 : 0, port2 ? 1 : 0,
++        ARMSX2TouchPadPort() + 1, swap_active ? 1 : 0, reason ? reason : "unknown");
+ }
+ 
+ u32 ARMSX2ConnectedGamepadCount()
+@@ -588,40 +641,45 @@ u32 ARMSX2ConnectedGamepadCount()
+ 
+ unsigned int ARMSX2PadSlotForGamepadIndex(unsigned int gamepad_index)
+ {
+-    if (gamepad_index == 0)
+-        return 0;
+-
+     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
+ 
+-    // Two controllers should behave like normal PS2 ports 1/2. Three or four
+-    // controllers default to Port 1 multitap, which maps to 1A/1B/1C/1D.
+-    if (ARMSX2IOSMapsPort1Multitap(mode))
+-        return gamepad_index + 1;
+-
+-    // Port 2 multitap is an escape hatch for games that look there instead:
+-    // controller 2 remains 2A, controller 3/4 become 2B/2C.
+-    if (ARMSX2IOSMapsPort2Multitap(mode)) {
+-        if (gamepad_index == 1)
+-            return 1;
+-        return gamepad_index + 3;
++    unsigned int slot;
++    if (gamepad_index == 0) {
++        slot = 0;
++    } else if (ARMSX2IOSMapsPort1Multitap(mode)) {
++        // Two controllers should behave like normal PS2 ports 1/2. Three or four
++        // controllers default to Port 1 multitap, which maps to 1A/1B/1C/1D.
++        slot = gamepad_index + 1;
++    } else if (ARMSX2IOSMapsPort2Multitap(mode)) {
++        // Port 2 multitap is an escape hatch for games that look there instead:
++        // controller 2 remains 2A, controller 3/4 become 2B/2C.
++        slot = (gamepad_index == 1) ? 1 : gamepad_index + 3;
++    } else {
++        slot = (gamepad_index <= 1) ? gamepad_index : 0xffffffffu;
+     }
+ 
+-    return (gamepad_index <= 1) ? gamepad_index : 0xffffffffu;
++    // Swap exchanges the two normal ports, so one controller can play on the
++    // Player 2 side. Multitap slots are never swapped (see ARMSX2IOSSwapActive).
++    if (slot <= 1 && ARMSX2IOSSwapActive(mode))
++        slot = 1 - slot;
++
++    return slot;
+ }
+ 
+ static int ARMSX2GamepadIndexForPadSlot(u32 pad_index)
+ {
+-    if (pad_index == 0)
+-        return 0;
+-
+     const ARMSX2IOSMultitapMode mode = ARMSX2GetIOSMultitapMode();
+     if (ARMSX2IOSMapsPort1Multitap(mode)) {
++        if (pad_index == 0)
++            return 0;
+         if (pad_index >= 2 && pad_index <= 4)
+             return static_cast<int>(pad_index - 1);
+         return -1;
+     }
+ 
+     if (ARMSX2IOSMapsPort2Multitap(mode)) {
++        if (pad_index == 0)
++            return 0;
+         if (pad_index == 1)
+             return 1;
+         if (pad_index >= 5 && pad_index <= 6)
+@@ -629,7 +687,9 @@ static int ARMSX2GamepadIndexForPadSlot(u32 pad_index)
+         return -1;
+     }
+ 
+-    return (pad_index == 1) ? 1 : -1;
++    if (pad_index <= 1)
++        return ARMSX2IOSSwapActive(mode) ? static_cast<int>(1 - pad_index) : static_cast<int>(pad_index);
++    return -1;
+ }
+ 
+ extern "C" void ARMSX2_iOSUpdatePadVibration(u32 pad_index, float large_intensity, float small_intensity)
+diff --git a/platforms/ios/Runtime/GamepadRefresh.mm b/platforms/ios/Runtime/GamepadRefresh.mm
+index 0583bf5..c705898 100644
+--- a/platforms/ios/Runtime/GamepadRefresh.mm
++++ b/platforms/ios/Runtime/GamepadRefresh.mm
+@@ -58,7 +58,7 @@ void ARMSX2RefreshIOSGamepads()
+             const u32 pad_slot = ARMSX2PadSlotForGamepadIndex(slot);
+             const u32 pressure = PadDualshock2::Inputs::PAD_PRESSURE;
+             if (PadBase* pad = pad_slot < Pad::NUM_CONTROLLER_PORTS ? Pad::GetPad(static_cast<u8>(pad_slot)) : nullptr;
+-                pad && pad->GetRawInput(pressure) != 0 && !(pad_slot == 0 && g_touchPadState[pressure]))
++                pad && pad->GetRawInput(pressure) != 0 && !(pad_slot == ARMSX2TouchPadUnifiedSlot() && g_touchPadState[pressure]))
+                 pad->Set(pressure, 0.0f);
+             SDL_CloseGamepad(gamepad);
+             s_gamepads[slot] = nullptr;
+diff --git a/platforms/ios/Runtime/HostImpls.mm b/platforms/ios/Runtime/HostImpls.mm
+index 15bc47a..7ac47a9 100644
+--- a/platforms/ios/Runtime/HostImpls.mm
++++ b/platforms/ios/Runtime/HostImpls.mm
+@@ -287,7 +287,9 @@ namespace Host
+             return;
+         }
+ 
+-        PadBase* pad = Pad::GetPad(0, 0);
++        // The simulator keyboard merges with the touch pad, so it follows
++        // the touch pad's player (Player 1 unless set to Player 2).
++        PadBase* pad = Pad::GetPad(static_cast<u8>(ARMSX2TouchPadPort()), 0);
+         if (!pad) return;
+ 
+ #if TARGET_OS_SIMULATOR
+@@ -344,7 +346,10 @@ namespace Host
+                 if (!gamepad_pad)
+                     continue;
+ 
+-                ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, gamepad_index == 0);
++                // Preserve touch-held buttons only on the pad the touch
++                // controls play as: with touch on Player 2, Player 1's
++                // controller is somebody else and must clear normally.
++                ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, pad_slot == ARMSX2TouchPadUnifiedSlot());
+             }
+         }
+     }
+diff --git a/platforms/ios/Runtime/IOSRuntime.h b/platforms/ios/Runtime/IOSRuntime.h
+index f963342..440c2e0 100644
+--- a/platforms/ios/Runtime/IOSRuntime.h
++++ b/platforms/ios/Runtime/IOSRuntime.h
+@@ -119,6 +119,13 @@ extern const int s_defaultMap[ARMSX2_GAMEPAD_MAPPING_COUNT];
+ // Gamepad helpers.
+ void ARMSX2RefreshIOSGamepads();
+ unsigned int ARMSX2PadSlotForGamepadIndex(unsigned int gamepad_index);
++// Which PS2 port the virtual (touch) pad plays as: 0 = Player 1, 1 = Player 2.
++// Fixed at boot by ARMSX2ApplyIOSMultitapConfig, like Android's touch player.
++unsigned int ARMSX2TouchPadPort();
++// Unified slot of the touch pad's main slot (equals the port for main slots).
++unsigned int ARMSX2TouchPadUnifiedSlot();
++// True when physical controllers swap the two normal ports (never multitap).
++bool ARMSX2SwapControllerPorts();
+ void ARMSX2ApplyPendingGamepadRumble(unsigned int gamepad_index);
+ struct PadBase;
+ void ARMSX2ApplyIOSGamepadInput(unsigned int gamepad_index, struct SDL_Gamepad* gamepad,
+diff --git a/platforms/ios/Swift/Controls/GamepadSettingsView.swift b/platforms/ios/Swift/Controls/GamepadSettingsView.swift
+index 2a506b4..d8089bf 100644
+--- a/platforms/ios/Swift/Controls/GamepadSettingsView.swift
++++ b/platforms/ios/Swift/Controls/GamepadSettingsView.swift
+@@ -642,6 +642,7 @@ struct ControllerMacrosSettingsView: View {
+ struct LocalMultiplayerSettingsView: View {
+     static let controllerTargetOrder = [
+         "settings.local-multiplayer.multitap-mode",
++        "settings.local-multiplayer.swap-ports",
+     ]
+ 
+     @State private var settings = SettingsStore.shared
+@@ -679,6 +680,19 @@ struct LocalMultiplayerSettingsView: View {
+                 Text(settings.localized("Disabled maps controllers 1-2 to normal PS2 ports. Port 1 Multitap maps controllers 1-4 to 1A/1B/1C/1D. Port 2 Multitap keeps controller 1 on Port 1 and maps controllers 2-4 to Port 2 multitap slots."))
+                     .foregroundStyle(.secondary)
+             }
++
++            Section {
++                Toggle(settings.localized("Swap Player 1 and Player 2 Controllers"), isOn: Bindable(settings.controller).swapControllerPorts)
++                    .controllerAccessibilityToggleTarget(
++                        id: "settings.local-multiplayer.swap-ports",
++                        label: settings.localized("Swap Player 1 and Player 2 Controllers"),
++                        isOn: Bindable(settings.controller).swapControllerPorts)
++                Text(settings.localized("Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply."))
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++            } header: {
++                Text(settings.localized("Player Ports"))
++            }
+         }
+         .controllerAccessibilityTargetOrder(Self.controllerTargetOrder)
+         .navigationTitle(settings.localized("Local Multiplayer"))
+diff --git a/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift b/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
+index d606f4b..f42a689 100644
+--- a/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
++++ b/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
+@@ -78,6 +78,14 @@ struct VirtualPadSettingsView: View {
+             }
+ 
+             Section(settings.localized("Gameplay")) {
++                controllerPicker(settings.localized("Virtual Pad Plays As"), selection: Bindable(settings.controller).touchPadPlayer, options: [
++                    (0, settings.localized("Player 1")),
++                    (1, settings.localized("Player 2")),
++                ])
++                Text(settings.localized("Which player the on-screen controls are. Player 2 lets one person play on a controller and another on the touch screen, or play games on the Player 2 side. Restart the game to apply."))
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++
+                 controllerToggle(settings.localized("Hide Virtual Pad When Controller Is Connected"), isOn: Bindable(settings.controller).autoHideVirtualPadWhenControllerConnected)
+                 Text(settings.localized("Automatically hides the on-screen controls while an external controller is connected."))
+                     .font(.caption)
+diff --git a/platforms/ios/Swift/Gameplay/GameScreenView.swift b/platforms/ios/Swift/Gameplay/GameScreenView.swift
+index 831c3c4..499caf7 100644
+--- a/platforms/ios/Swift/Gameplay/GameScreenView.swift
++++ b/platforms/ios/Swift/Gameplay/GameScreenView.swift
+@@ -625,12 +625,40 @@ struct GameScreenView: View {
+         }
+     }
+ 
++    /// Whether a connected controller plays as the same player as the touch
++    /// controls. Only that controller may auto-hide the virtual pad: with the
++    /// virtual pad on Player 2, a Player 1 controller is somebody else.
++    /// Mirrors ARMSX2PadSlotForGamepadIndex for the two normal ports.
++    private var controllerOnTouchPlayerConnected: Bool {
++        let count = GCController.controllers().count
++        guard count > 0 else { return false }
++        let touchIsP2 = settings.controller.touchPadPlayer == 1
++        switch settings.controller.controllerMultitapMode {
++        case 2, 4:
++            // Port 1 multitap: controller 1 is 1A, the rest are multitap
++            // slots, so no controller plays as Player 2.
++            return !touchIsP2
++        case 3:
++            // Port 2 multitap: controller 1 is Player 1, controller 2 is 2A.
++            return touchIsP2 ? count >= 2 : true
++        case 0 where count >= 3:
++            // Auto with 3+ controllers enables Port 1 multitap at boot.
++            return !touchIsP2
++        default:
++            let firstIsP2 = settings.controller.swapControllerPorts
++            if touchIsP2 {
++                return firstIsP2 || (count >= 2 && !firstIsP2)
++            }
++            return !firstIsP2 || (count >= 2 && firstIsP2)
++        }
++    }
++
+     private var effectiveVirtualPadVisible: Bool {
+         if session.isEmulationOnlyMode {
+             return session.emulationOnlyPresentation.showsVirtualControls
+         }
+         return session.userVirtualPadVisible &&
+-            (!settings.controller.autoHideVirtualPadWhenControllerConnected || !externalControllerConnected) &&
++            (!settings.controller.autoHideVirtualPadWhenControllerConnected || !controllerOnTouchPlayerConnected) &&
+             overlay.overlayRoute != .pausedPresenting(.padLayout)
+     }
+ 
+@@ -679,6 +707,6 @@ struct GameScreenView: View {
+     }
+ 
+     private var virtualPadHiddenByController: Bool {
+-        session.userVirtualPadVisible && settings.controller.autoHideVirtualPadWhenControllerConnected && externalControllerConnected
++        session.userVirtualPadVisible && settings.controller.autoHideVirtualPadWhenControllerConnected && controllerOnTouchPlayerConnected
+     }
+ }
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Controller.swift b/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
+index c3a3cfa..08ba6b2 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
+@@ -142,6 +142,14 @@ extension SettingsStore.Controller {
+         section: "ARMSX2iOS/Gamepad", key: "MultitapMode", default: 0,
+         suppressible: false,
+         codec: .int)
++    static let _touchPadPlayerConfig = Setting<Int>(
++        section: "ARMSX2iOS/Gamepad", key: "TouchPadPlayer", default: 0,
++        suppressible: false,
++        codec: .int)
++    static let _swapControllerPortsConfig = Setting<Bool>(
++        section: "ARMSX2iOS/Gamepad", key: "SwapControllerPorts", default: false,
++        suppressible: false,
++        codec: .bool)
+     static let _controllerMacroQuickMenuConfig = Setting<ControllerMacroBinding>(
+         section: "ARMSX2iOS/Gamepad", key: "MacroQuickMenu",
+         default: ControllerMacroAction.quickMenu.defaultBinding,
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift b/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
+index 5ee84df..4ca2f75 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
+@@ -280,6 +280,8 @@ extension SettingsStore {
+         controller.invertRightStickY = false
+         appLanguage = .system
+         controller.controllerMultitapMode = 0
++        controller.touchPadPlayer = 0
++        controller.swapControllerPorts = false
+         controller.resetControllerMacros()
+         autoOpenStikDebug = false
+         jitScriptProtocol = JITScriptProtocol.defaultValue
+diff --git a/platforms/ios/Swift/Settings/SettingsStoreController.swift b/platforms/ios/Swift/Settings/SettingsStoreController.swift
+index 68b99fb..10d09c3 100644
+--- a/platforms/ios/Swift/Settings/SettingsStoreController.swift
++++ b/platforms/ios/Swift/Settings/SettingsStoreController.swift
+@@ -158,6 +158,8 @@ extension SettingsStore {
+             return overrides
+         }
+         var controllerMultitapMode: Int = 0 { didSet { commit(Self._controllerMultitapModeConfig, controllerMultitapMode) } }
++        var touchPadPlayer: Int = 0 { didSet { commit(Self._touchPadPlayerConfig, touchPadPlayer) } }
++        var swapControllerPorts: Bool = false { didSet { commit(Self._swapControllerPortsConfig, swapControllerPorts) } }
+         var controllerMacroQuickMenu = ControllerMacroAction.quickMenu.defaultBinding {
+             didSet { commit(Self._controllerMacroQuickMenuConfig, controllerMacroQuickMenu) }
+         }
+@@ -210,6 +212,8 @@ extension SettingsStore {
+             invertRightStickX = Self._invertRightStickXConfig.load()
+             invertRightStickY = Self._invertRightStickYConfig.load()
+             controllerMultitapMode = Self._controllerMultitapModeConfig.load()
++            touchPadPlayer = Self._touchPadPlayerConfig.load()
++            swapControllerPorts = Self._swapControllerPortsConfig.load()
+             if !Self._controllerMacroQuickMenuSelectPauseMigration.load() {
+                 if Self._controllerMacroQuickMenuConfig.load() == ControllerMacroBinding(first: .l3, second: .r3) {
+                     Self._controllerMacroQuickMenuConfig.write(ControllerMacroAction.quickMenu.defaultBinding)
+diff --git a/platforms/ios/assets/resources/Localizable.xcstrings b/platforms/ios/assets/resources/Localizable.xcstrings
+index 3e4f779..aa3f81b 100644
+--- a/platforms/ios/assets/resources/Localizable.xcstrings
++++ b/platforms/ios/assets/resources/Localizable.xcstrings
+@@ -1948,6 +1948,17 @@
+         }
+       }
+     },
++    "Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "1台目のコントローラーを2P、2台目を1Pにします。コントローラー1台でも2P側でプレイできます。通常ポートのみに適用され、マルチタップのスロットには適用されません。変更後はゲームを再起動してください。"
++          }
++        }
++      }
++    },
+     "Menu" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -2538,6 +2549,39 @@
+         }
+       }
+     },
++    "Player 1" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "1P"
++          }
++        }
++      }
++    },
++    "Player 2" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "2P"
++          }
++        }
++      }
++    },
++    "Player Ports" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "プレイヤーポート"
++          }
++        }
++      }
++    },
+     "Replace Photo" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -3423,6 +3467,17 @@
+         }
+       }
+     },
++    "Swap Player 1 and Player 2 Controllers" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "1Pと2Pのコントローラーを入れ替える"
++          }
++        }
++      }
++    },
+     "Tap a session to report it. The last 10 launches are kept." : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -3836,6 +3891,17 @@
+         }
+       }
+     },
++    "Virtual Pad Plays As" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "仮想パッドのプレイヤー"
++          }
++        }
++      }
++    },
+     "What happened" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -3954,6 +4020,17 @@
+         }
+       }
+     },
++    "Which player the on-screen controls are. Player 2 lets one person play on a controller and another on the touch screen, or play games on the Player 2 side. Restart the game to apply." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "画面上のコントローラーがどちらのプレイヤーになるかを選びます。2Pにすると、コントローラーの人とタッチ画面の人で対戦したり、2P側でゲームをプレイしたりできます。変更後はゲームを再起動してください。"
++          }
++        }
++      }
++    },
+     "Won't boot" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/platforms/ios/scripts/tests/test_ios_localization_parity.py b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+index d9b8827..21d394d 100644
+--- a/platforms/ios/scripts/tests/test_ios_localization_parity.py
++++ b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+@@ -23,7 +23,7 @@ class TestLocalizationParity(unittest.TestCase):
+         self.assertEqual(data.get("version"), "1.1")
+         self.assertEqual(data.get("sourceLanguage"), "en")
+         self.assertIn("strings", data)
+-        self.assertEqual(len(data["strings"]), 776)
++        self.assertEqual(len(data["strings"]), 783)
+ 
+     def test_info_plist_cfbundlelocalizations(self):
+         self.assertTrue(INFO_PLIST_PATH.exists(), f"Missing {INFO_PLIST_PATH}")
+diff --git a/platforms/ios/scripts/tests/test_ios_touch_player_ports.py b/platforms/ios/scripts/tests/test_ios_touch_player_ports.py
+new file mode 100644
+index 0000000..408c390
+--- /dev/null
++++ b/platforms/ios/scripts/tests/test_ios_touch_player_ports.py
+@@ -0,0 +1,100 @@
++"""Touch pad player and controller port swap (iOS parity with Android).
++
++Android ARMSX2 ships "Touch controls play as" (Player 1 / Player 2) and
++controller-to-player-slot assignment. iOS hardcoded the virtual pad to
++Port 1 and the first controller to Player 1, so games with a Player 2
++side (beatmania / IIDX single play) could not be played on the 2P side
++with touch controls or a single controller. These tests pin the iOS
++implementation: the touch port is fixed at boot after Port 2 is plugged
++in, the swap exchanges only the two normal ports, and touch-preservation
++follows the touch pad's player instead of assuming Player 1.
++"""
++
++import unittest
++
++from ios_source import RUNTIME_DIR, read, swift, without_comments, block
++
++
++class TouchPadPortIsBootFixed(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.input_mm = without_comments(read(RUNTIME_DIR / "GamepadInput.mm"))
++        cls.apply = block(cls.input_mm, "void ARMSX2ApplyIOSMultitapConfig")
++
++    def test_settings_are_read(self):
++        self.assertIn('"TouchPadPlayer"', self.apply)
++        self.assertIn('"SwapControllerPorts"', self.apply)
++
++    def test_touch_port_resets_before_plugging_in_port_2(self):
++        reset = self.apply.index("s_touchPadPort.store(0")
++        ensure = self.apply.index("ARMSX2EnsureIOSPadType(1)")
++        move = self.apply.index("s_touchPadPort.store(1")
++        self.assertLess(reset, ensure, "touch port must reset to Player 1 first")
++        self.assertLess(ensure, move, "touch may only move to Player 2 after Port 2 exists")
++
++    def test_port_2_plugged_in_for_touch_or_swap(self):
++        self.assertIn("touch_is_p2 || swap_active", self.apply)
++
++
++class SwapExchangesNormalPortsOnly(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.input_mm = without_comments(read(RUNTIME_DIR / "GamepadInput.mm"))
++
++    def test_swap_active_excludes_multitap(self):
++        swap_active = block(self.input_mm, "static bool ARMSX2IOSSwapActive")
++        self.assertIn("!ARMSX2IOSMapsPort1Multitap(mode)", swap_active)
++        self.assertIn("!ARMSX2IOSMapsPort2Multitap(mode)", swap_active)
++
++    def test_slot_mapping_flips_only_normal_ports(self):
++        slot_fn = block(self.input_mm, "unsigned int ARMSX2PadSlotForGamepadIndex")
++        self.assertIn("slot <= 1 && ARMSX2IOSSwapActive(mode)", slot_fn)
++        self.assertIn("slot = 1 - slot", slot_fn)
++
++    def test_rumble_mapping_inverts_the_swap(self):
++        index_fn = block(self.input_mm, "static int ARMSX2GamepadIndexForPadSlot")
++        self.assertIn("1 - pad_index", index_fn)
++
++
++class TouchRoutingFollowsTouchPlayer(unittest.TestCase):
++    def test_bridge_writes_to_touch_port(self):
++        bridge = without_comments(read(RUNTIME_DIR.parent / "Bridge" / "ARMSX2Bridge+Input.mm"))
++        self.assertNotIn("Pad::GetPad(0, 0)", bridge)
++        self.assertEqual(bridge.count("ARMSX2TouchPadPort()"), 3)
++
++    def test_physical_input_preserves_touch_on_its_own_pad(self):
++        host = without_comments(read(RUNTIME_DIR / "HostImpls.mm"))
++        self.assertIn("pad_slot == ARMSX2TouchPadUnifiedSlot()", host)
++        self.assertNotIn("gamepad_pad, gamepad_index == 0", host)
++
++    def test_disconnect_pressure_preserve_follows_touch_player(self):
++        refresh = without_comments(read(RUNTIME_DIR / "GamepadRefresh.mm"))
++        self.assertIn("pad_slot == ARMSX2TouchPadUnifiedSlot() && g_touchPadState[pressure]", refresh)
++
++
++class SettingsAndUI(unittest.TestCase):
++    def test_setting_keys_exist(self):
++        controller = read(swift("SettingsStore+Controller.swift"))
++        self.assertIn('key: "TouchPadPlayer"', controller)
++        self.assertIn('key: "SwapControllerPorts"', controller)
++
++    def test_virtual_pad_picker_exists(self):
++        view = read(swift("VirtualPadSettingsView.swift"))
++        self.assertIn('"Virtual Pad Plays As"', view)
++        self.assertIn("touchPadPlayer", view)
++
++    def test_swap_toggle_exists(self):
++        view = read(swift("GamepadSettingsView.swift"))
++        self.assertIn('"Swap Player 1 and Player 2 Controllers"', view)
++        self.assertIn("swapControllerPorts", view)
++
++    def test_auto_hide_only_for_same_player_controller(self):
++        screen = without_comments(read(swift("GameScreenView.swift")))
++        self.assertIn("controllerOnTouchPlayerConnected", screen)
++        visible = block(screen, "private var effectiveVirtualPadVisible")
++        self.assertIn("!controllerOnTouchPlayerConnected", visible)
++        self.assertNotIn("!externalControllerConnected", visible)
++
++
++if __name__ == "__main__":
++    unittest.main()

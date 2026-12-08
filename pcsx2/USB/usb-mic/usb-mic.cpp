@@ -35,6 +35,10 @@
 // Android: Oboe is the platform's audio backend, so the mic device talks to AAudio through it.
 // The cubeb path below stays for every other platform (and as the fallback when oboe is disabled).
 #include "USB/usb-mic/audiodev-oboe.h"
+#elif ARMSX2_USE_IOS_AUDIODEV
+// iOS: cubeb has no usable capture backend there (its AudioUnit backend is disabled for
+// embedded SDKs), so the mic device captures through AVAudioEngine instead.
+#include "USB/usb-mic/audiodev-ios.h"
 #else
 #include "USB/usb-mic/audiodev-cubeb.h"
 #endif
@@ -1126,6 +1130,14 @@ namespace usb_mic
 
 			if (!dev0.empty())
 				s->audsrc[0] = AudioDevice::CreateDevice(AUDIODIR_SOURCE, 1, std::move(dev0), latency0);
+			else
+			{
+				// No host input configured: fall back to a silent source, the way HeadsetDevice
+				// does, so a device that merely embeds a microphone (the SEGA Seamic) still
+				// enumerates instead of failing creation outright. Frontends that want real
+				// audio seed an input device name when the device is selected.
+				s->audsrc[0] = AudioDevice::CreateNoopDevice(AUDIODIR_SOURCE, 1);
+			}
 
 			s->f.mode = MIC_MODE_SINGLE;
 		}
@@ -1330,6 +1342,8 @@ std::unique_ptr<AudioDevice> AudioDevice::CreateDevice(AudioDir dir, u32 channel
 {
 #if ARMSX2_USE_OBOE
 	return std::make_unique<usb_mic::audiodev_oboe::OboeAudioDevice>(dir, channels, std::move(devname), latency);
+#elif ARMSX2_USE_IOS_AUDIODEV
+	return std::make_unique<usb_mic::audiodev_ios::IOSAudioDevice>(dir, channels, std::move(devname), latency);
 #else
 	return std::make_unique<usb_mic::audiodev_cubeb::CubebAudioDevice>(dir, channels, std::move(devname), latency);
 #endif
@@ -1339,6 +1353,8 @@ std::vector<std::pair<std::string, std::string>> AudioDevice::GetInputDeviceList
 {
 #if ARMSX2_USE_OBOE
 	return usb_mic::audiodev_oboe::OboeAudioDevice::GetDeviceList(true);
+#elif ARMSX2_USE_IOS_AUDIODEV
+	return usb_mic::audiodev_ios::IOSAudioDevice::GetDeviceList(true);
 #else
 	return usb_mic::audiodev_cubeb::CubebAudioDevice::GetDeviceList(true);
 #endif
@@ -1348,6 +1364,8 @@ std::vector<std::pair<std::string, std::string>> AudioDevice::GetOutputDeviceLis
 {
 #if ARMSX2_USE_OBOE
 	return usb_mic::audiodev_oboe::OboeAudioDevice::GetDeviceList(false);
+#elif ARMSX2_USE_IOS_AUDIODEV
+	return usb_mic::audiodev_ios::IOSAudioDevice::GetDeviceList(false);
 #else
 	return usb_mic::audiodev_cubeb::CubebAudioDevice::GetDeviceList(false);
 #endif

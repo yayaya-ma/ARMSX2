@@ -159,6 +159,16 @@ extension SettingsStore {
         }
         var controllerMultitapMode: Int = 0 { didSet { commit(Self._controllerMultitapModeConfig, controllerMultitapMode) } }
         var touchPadPlayer: Int = 0 { didSet { commit(Self._touchPadPlayerConfig, touchPadPlayer) } }
+        var usbPort1Device: String = "None" {
+            didSet {
+                // Not a plain commit: the bridge writes USB1/Type through the
+                // core's USB::SetConfigDevice and follows up per device —
+                // seeding the Seamic's microphone source and asking for record
+                // permission when the Seamic is selected.
+                guard !suppressINIWrites else { return }
+                ARMSX2Bridge.setUSBDevice(usbPort1Device, forPort: 0)
+            }
+        }
         var swapControllerPorts: Bool = false { didSet { commit(Self._swapControllerPortsConfig, swapControllerPorts) } }
         var controllerMacroQuickMenu = ControllerMacroAction.quickMenu.defaultBinding {
             didSet { commit(Self._controllerMacroQuickMenuConfig, controllerMacroQuickMenu) }
@@ -213,6 +223,7 @@ extension SettingsStore {
             invertRightStickY = Self._invertRightStickYConfig.load()
             controllerMultitapMode = Self._controllerMultitapModeConfig.load()
             touchPadPlayer = Self._touchPadPlayerConfig.load()
+            usbPort1Device = Self._usbPort1DeviceConfig.load()
             swapControllerPorts = Self._swapControllerPortsConfig.load()
             if !Self._controllerMacroQuickMenuSelectPauseMigration.load() {
                 if Self._controllerMacroQuickMenuConfig.load() == ControllerMacroBinding(first: .l3, second: .r3) {

@@ -1,0 +1,785 @@
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 6bc1bb8..9424a97 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -1625,6 +1625,16 @@ if(ARMSX2_IOS)
+ 		list(APPEND pcsx2Sources
+ 			Apple/AppleEmbeddedStubs.cpp)
+ 	endif()
++	# The emulated USB microphones need a host audio *input* device. On iOS cubeb has
++	# no capture backend (its AudioUnit backend is disabled for embedded SDKs), so the
++	# usb-mic stack gets its own AVAudioEngine-backed AudioDevice next to cubeb's; the
++	# factory in usb-mic.cpp picks it via ARMSX2_USE_IOS_AUDIODEV. The app target
++	# already links AVFoundation, which is all this file needs.
++	list(APPEND pcsx2USBSources
++		USB/usb-mic/audiodev-ios.mm)
++	list(APPEND pcsx2USBHeaders
++		USB/usb-mic/audiodev-ios.h)
++	target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_USE_IOS_AUDIODEV)
+ endif()
+ 
+ # These ones benefit a lot from LTO
+diff --git a/pcsx2/USB/usb-mic/audiodev-ios.h b/pcsx2/USB/usb-mic/audiodev-ios.h
+new file mode 100644
+index 0000000..00e773e
+--- /dev/null
++++ b/pcsx2/USB/usb-mic/audiodev-ios.h
+@@ -0,0 +1,65 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-FileCopyrightText: 2026 ARMSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++#pragma once
++
++#include "USB/shared/ringbuffer.h"
++#include "USB/USB.h"
++#include "audiodev.h"
++
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace usb_mic
++{
++	namespace audiodev_ios
++	{
++		// AVAudioEngine-backed capture device for iOS/tvOS, the counterpart of
++		// audiodev-oboe on Android. cubeb cannot capture on iOS (its AudioUnit
++		// backend is disabled for embedded SDKs), so the emulated USB
++		// microphones (SingStar, and the mic inside the SEGA Seamic) read from
++		// here instead. Input only: nothing on iOS needs an emulated USB
++		// speaker, so sink streams fail Start() and callers keep their noop
++		// fallback.
++		//
++		// The device name is a marker, not an enumeration: "ios_default" (and
++		// "cubeb_default", the backend-neutral default marker shared with the
++		// other backends) both open the system default microphone route.
++		class IOSAudioDevice final : public AudioDevice
++		{
++		public:
++			IOSAudioDevice(AudioDir dir, u32 channels, std::string devname, s32 latency);
++			~IOSAudioDevice();
++
++			static std::vector<std::pair<std::string, std::string>> GetDeviceList(bool input);
++
++			uint32_t GetBuffer(short* buff, uint32_t frames) override;
++			uint32_t SetBuffer(short* buff, uint32_t frames) override;
++			bool GetFrames(uint32_t* size) override;
++			void SetResampling(int samplerate) override;
++			bool Start() override;
++			void Stop() override;
++
++		protected:
++			void ResetBuffers();
++
++		private:
++			u32 mSampleRate = 48000;
++			u32 mLatency = 50;
++			std::string mDeviceName;
++
++			// AVAudioEngine* / AVAudioConverter*, held as void* so the header
++			// stays plain C++ for the translation units that include it through
++			// usb-mic.cpp. Owned by this device; created in Start(), released
++			// in Stop().
++			void* mEngine = nullptr;
++			void* mConverter = nullptr;
++			bool mRunning = false;
++
++			RingBuffer mBuffer;
++			std::mutex mMutex;
++		};
++	} // namespace audiodev_ios
++} // namespace usb_mic
+diff --git a/pcsx2/USB/usb-mic/audiodev-ios.mm b/pcsx2/USB/usb-mic/audiodev-ios.mm
+new file mode 100644
+index 0000000..1e7cd40
+--- /dev/null
++++ b/pcsx2/USB/usb-mic/audiodev-ios.mm
+@@ -0,0 +1,224 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-FileCopyrightText: 2026 ARMSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++#include "USB/usb-mic/audiodev-ios.h"
++#include "USB/USB.h"
++#include "Host.h"
++#include "common/Console.h"
++
++#import <AVFoundation/AVFoundation.h>
++
++#include <algorithm>
++#include <cstring>
++
++namespace usb_mic
++{
++	namespace audiodev_ios
++	{
++		IOSAudioDevice::IOSAudioDevice(AudioDir dir, u32 channels, std::string devname, s32 latency)
++			: AudioDevice(dir, channels)
++			, mLatency(latency > 0 ? static_cast<u32>(latency) : 50u)
++			, mDeviceName(std::move(devname))
++		{
++		}
++
++		IOSAudioDevice::~IOSAudioDevice()
++		{
++			Stop();
++		}
++
++		std::vector<std::pair<std::string, std::string>> IOSAudioDevice::GetDeviceList(bool input)
++		{
++			std::vector<std::pair<std::string, std::string>> ret;
++			ret.emplace_back("", TRANSLATE_SV("USB", "Not Connected"));
++			if (input)
++				ret.emplace_back("ios_default", TRANSLATE_SV("USB", "Built-in Microphone"));
++			return ret;
++		}
++
++		bool IOSAudioDevice::Start()
++		{
++			if (mRunning)
++				Stop();
++
++			if (mAudioDir != AUDIODIR_SOURCE)
++			{
++				Console.Error("(audiodev_ios) Output streams are not supported on iOS.");
++				return false;
++			}
++
++			// The emulator's own output runs through the shared session, so switch it to a
++			// category that allows capture alongside playback before touching the engine.
++			// Without record permission iOS hands the engine silent buffers; the frontend
++			// asks for permission when the device is selected in settings.
++			AVAudioSession* session = [AVAudioSession sharedInstance];
++			NSError* session_error = nil;
++			[session setCategory:AVAudioSessionCategoryPlayAndRecord
++					 withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker
++						   error:&session_error];
++			if (session_error)
++				Console.Warning("(audiodev_ios) setCategory failed: %s", session_error.localizedDescription.UTF8String);
++			session_error = nil;
++			[session setActive:YES error:&session_error];
++			if (session_error)
++			{
++				Console.Error("(audiodev_ios) setActive failed: %s", session_error.localizedDescription.UTF8String);
++				return false;
++			}
++
++			AVAudioEngine* engine = [[AVAudioEngine alloc] init];
++			AVAudioInputNode* input = engine.inputNode;
++			AVAudioFormat* hw_format = [input outputFormatForBus:0];
++			if (!hw_format || hw_format.sampleRate <= 0)
++			{
++				Console.Error("(audiodev_ios) No input format available (microphone route missing?).");
++				return false;
++			}
++
++			// The emulated device consumes interleaved S16 at the rate SetResampling() last
++			// asked for (48 kHz for the Seamic's mic); the converter bridges the hardware
++			// rate/format to it, the same contract the cubeb backend's stream rate serves.
++			AVAudioFormat* target_format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
++																			  sampleRate:mSampleRate
++																				channels:mChannels
++																			 interleaved:YES];
++			AVAudioConverter* converter = [[AVAudioConverter alloc] initFromFormat:hw_format toFormat:target_format];
++			if (!target_format || !converter)
++			{
++				Console.Error("(audiodev_ios) Failed to create the sample rate converter.");
++				return false;
++			}
++
++			ResetBuffers();
++
++			const double rate_ratio = target_format.sampleRate / hw_format.sampleRate;
++			[input installTapOnBus:0
++						bufferSize:1024
++							format:hw_format
++							 block:^(AVAudioPCMBuffer* buffer, AVAudioTime* when) {
++								 // Runs on the audio engine's thread; the ring buffer and
++								 // its mutex are the same hand-off the cubeb callback uses.
++								 const AVAudioFrameCount capacity =
++									 static_cast<AVAudioFrameCount>(buffer.frameLength * rate_ratio) + 64;
++								 AVAudioPCMBuffer* out_buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:target_format
++																							   frameCapacity:capacity];
++								 if (!out_buffer)
++									 return;
++
++								 __block BOOL supplied = NO;
++								 AVAudioConverterInputBlock input_block = ^AVAudioBuffer* _Nullable(
++									 AVAudioPacketCount in_number_of_packets, AVAudioStatus* out_status) {
++									 if (supplied)
++									 {
++										 // NoDataNow, not EndOfStream: the tap delivers more
++										 // buffers later and the converter keeps its state.
++										 *out_status = AVAudioConverterInputStatus_NoDataNow;
++										 return nil;
++									 }
++									 supplied = YES;
++									 *out_status = AVAudioConverterInputStatus_HaveData;
++									 return buffer;
++								 };
++
++								 NSError* convert_error = nil;
++								 const AVAudioConverterOutputStatus status =
++									 [converter convertToBuffer:out_buffer error:&convert_error withInputFromBlock:input_block];
++								 if (status == AVAudioConverterOutputStatus_Error || out_buffer.frameLength == 0)
++									 return;
++
++								 const int16_t* data = out_buffer.int16ChannelData[0];
++								 if (!data)
++									 return;
++								 std::lock_guard<std::mutex> lk(mMutex);
++								 mBuffer.write(data, out_buffer.frameLength * sizeof(int16_t) * mChannels);
++							 }];
++
++			NSError* start_error = nil;
++			[engine prepare];
++			if (![engine startAndReturnError:&start_error])
++			{
++				Console.Error("(audiodev_ios) Engine start failed: %s",
++					start_error ? start_error.localizedDescription.UTF8String : "unknown error");
++				[input removeTapOnBus:0];
++				return false;
++			}
++
++			mEngine = (__bridge_retained void*)engine;
++			mConverter = (__bridge_retained void*)converter;
++			mRunning = true;
++			Console.WriteLn("(audiodev_ios) Capturing '%s' at %u Hz (%u ch) from a %.0f Hz route.",
++				mDeviceName.c_str(), mSampleRate, mChannels, hw_format.sampleRate);
++			return true;
++		}
++
++		void IOSAudioDevice::Stop()
++		{
++			if (mEngine)
++			{
++				AVAudioEngine* engine = (__bridge AVAudioEngine*)mEngine;
++				[engine.inputNode removeTapOnBus:0];
++				[engine stop];
++				CFRelease(mEngine);
++				mEngine = nullptr;
++			}
++			if (mConverter)
++			{
++				CFRelease(mConverter);
++				mConverter = nullptr;
++			}
++			mRunning = false;
++		}
++
++		uint32_t IOSAudioDevice::GetBuffer(short* buff, uint32_t frames)
++		{
++			if (!mRunning)
++				return 0;
++
++			std::lock_guard<std::mutex> lk(mMutex);
++			const size_t read_size = frames * sizeof(buff[0]) * GetChannels();
++			const size_t bytes_read = mBuffer.read(buff, read_size);
++			return static_cast<uint32_t>(bytes_read / sizeof(buff[0]) / GetChannels());
++		}
++
++		uint32_t IOSAudioDevice::SetBuffer(short* buff, uint32_t frames)
++		{
++			// No iOS sink; accept and drop, like the noop device does.
++			return frames;
++		}
++
++		bool IOSAudioDevice::GetFrames(uint32_t* size)
++		{
++			if (!mRunning)
++			{
++				*size = 0;
++				return true;
++			}
++
++			std::lock_guard<std::mutex> lk(mMutex);
++			*size = static_cast<uint32_t>(mBuffer.size() / sizeof(short) / GetChannels());
++			return true;
++		}
++
++		void IOSAudioDevice::SetResampling(int samplerate)
++		{
++			const bool was_started = mRunning;
++
++			Stop();
++
++			mSampleRate = static_cast<u32>(samplerate);
++
++			if (was_started)
++				Start();
++
++			ResetBuffers();
++		}
++
++		void IOSAudioDevice::ResetBuffers()
++		{
++			std::lock_guard<std::mutex> lk(mMutex);
++			const u32 samples = std::max((mSampleRate * mChannels * mLatency) / 1000u, 1024u * mChannels);
++			mBuffer.reset(sizeof(u16) * samples);
++		}
++	} // namespace audiodev_ios
++} // namespace usb_mic
+diff --git a/pcsx2/USB/usb-mic/usb-mic.cpp b/pcsx2/USB/usb-mic/usb-mic.cpp
+index 92bba78..9b6fa67 100644
+--- a/pcsx2/USB/usb-mic/usb-mic.cpp
++++ b/pcsx2/USB/usb-mic/usb-mic.cpp
+@@ -35,6 +35,10 @@
+ // Android: Oboe is the platform's audio backend, so the mic device talks to AAudio through it.
+ // The cubeb path below stays for every other platform (and as the fallback when oboe is disabled).
+ #include "USB/usb-mic/audiodev-oboe.h"
++#elif ARMSX2_USE_IOS_AUDIODEV
++// iOS: cubeb has no usable capture backend there (its AudioUnit backend is disabled for
++// embedded SDKs), so the mic device captures through AVAudioEngine instead.
++#include "USB/usb-mic/audiodev-ios.h"
+ #else
+ #include "USB/usb-mic/audiodev-cubeb.h"
+ #endif
+@@ -1126,6 +1130,14 @@ namespace usb_mic
+ 
+ 			if (!dev0.empty())
+ 				s->audsrc[0] = AudioDevice::CreateDevice(AUDIODIR_SOURCE, 1, std::move(dev0), latency0);
++			else
++			{
++				// No host input configured: fall back to a silent source, the way HeadsetDevice
++				// does, so a device that merely embeds a microphone (the SEGA Seamic) still
++				// enumerates instead of failing creation outright. Frontends that want real
++				// audio seed an input device name when the device is selected.
++				s->audsrc[0] = AudioDevice::CreateNoopDevice(AUDIODIR_SOURCE, 1);
++			}
+ 
+ 			s->f.mode = MIC_MODE_SINGLE;
+ 		}
+@@ -1330,6 +1342,8 @@ std::unique_ptr<AudioDevice> AudioDevice::CreateDevice(AudioDir dir, u32 channel
+ {
+ #if ARMSX2_USE_OBOE
+ 	return std::make_unique<usb_mic::audiodev_oboe::OboeAudioDevice>(dir, channels, std::move(devname), latency);
++#elif ARMSX2_USE_IOS_AUDIODEV
++	return std::make_unique<usb_mic::audiodev_ios::IOSAudioDevice>(dir, channels, std::move(devname), latency);
+ #else
+ 	return std::make_unique<usb_mic::audiodev_cubeb::CubebAudioDevice>(dir, channels, std::move(devname), latency);
+ #endif
+@@ -1339,6 +1353,8 @@ std::vector<std::pair<std::string, std::string>> AudioDevice::GetInputDeviceList
+ {
+ #if ARMSX2_USE_OBOE
+ 	return usb_mic::audiodev_oboe::OboeAudioDevice::GetDeviceList(true);
++#elif ARMSX2_USE_IOS_AUDIODEV
++	return usb_mic::audiodev_ios::IOSAudioDevice::GetDeviceList(true);
+ #else
+ 	return usb_mic::audiodev_cubeb::CubebAudioDevice::GetDeviceList(true);
+ #endif
+@@ -1348,6 +1364,8 @@ std::vector<std::pair<std::string, std::string>> AudioDevice::GetOutputDeviceLis
+ {
+ #if ARMSX2_USE_OBOE
+ 	return usb_mic::audiodev_oboe::OboeAudioDevice::GetDeviceList(false);
++#elif ARMSX2_USE_IOS_AUDIODEV
++	return usb_mic::audiodev_ios::IOSAudioDevice::GetDeviceList(false);
+ #else
+ 	return usb_mic::audiodev_cubeb::CubebAudioDevice::GetDeviceList(false);
+ #endif
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+index 9b4b5a0..b5c0308 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+@@ -12,10 +12,82 @@
+ 
+ #include "SIO/Pad/Pad.h"
+ #include "SIO/Pad/PadDualshock2.h"
++#include "Config.h"
++#include "USB/USB.h"
+ #include "VMManager.h"
+ 
+ #include "IOSRuntime.h"
+ 
++namespace
++{
++    // GenericInputBinding -> DualShock 2 input. Buttons report a pressure byte
++    // (0-255); stick directions report an effective 0..1 float.
++    u32 ARMSX2DS2InputForGeneric(GenericInputBinding generic, bool* is_stick)
++    {
++        *is_stick = false;
++        using In = PadDualshock2::Inputs;
++        switch (generic)
++        {
++            case GenericInputBinding::DPadUp: return In::PAD_UP;
++            case GenericInputBinding::DPadDown: return In::PAD_DOWN;
++            case GenericInputBinding::DPadLeft: return In::PAD_LEFT;
++            case GenericInputBinding::DPadRight: return In::PAD_RIGHT;
++            case GenericInputBinding::Cross: return In::PAD_CROSS;
++            case GenericInputBinding::Circle: return In::PAD_CIRCLE;
++            case GenericInputBinding::Square: return In::PAD_SQUARE;
++            case GenericInputBinding::Triangle: return In::PAD_TRIANGLE;
++            case GenericInputBinding::Select: return In::PAD_SELECT;
++            case GenericInputBinding::Start: return In::PAD_START;
++            case GenericInputBinding::L1: return In::PAD_L1;
++            case GenericInputBinding::L2: return In::PAD_L2;
++            case GenericInputBinding::R1: return In::PAD_R1;
++            case GenericInputBinding::R2: return In::PAD_R2;
++            case GenericInputBinding::L3: return In::PAD_L3;
++            case GenericInputBinding::R3: return In::PAD_R3;
++            case GenericInputBinding::LeftStickUp: *is_stick = true; return In::PAD_L_UP;
++            case GenericInputBinding::LeftStickDown: *is_stick = true; return In::PAD_L_DOWN;
++            case GenericInputBinding::LeftStickLeft: *is_stick = true; return In::PAD_L_LEFT;
++            case GenericInputBinding::LeftStickRight: *is_stick = true; return In::PAD_L_RIGHT;
++            case GenericInputBinding::RightStickUp: *is_stick = true; return In::PAD_R_UP;
++            case GenericInputBinding::RightStickDown: *is_stick = true; return In::PAD_R_DOWN;
++            case GenericInputBinding::RightStickLeft: *is_stick = true; return In::PAD_R_LEFT;
++            case GenericInputBinding::RightStickRight: *is_stick = true; return In::PAD_R_RIGHT;
++            default: return static_cast<u32>(-1);
++        }
++    }
++} // namespace
++
++// Mirrors a pad's current state onto the USB device attached to the same
++// port, the iOS counterpart of Android's "USB device <- pad bridge"
++// (native-lib.cpp). iOS has no InputManager bindings for USB devices to
++// consume, so an attached device would otherwise never see a button press.
++// The bridge is stateless: the attached device's own Bindings() say which
++// generic input each bind wants, so any device with generic mappings (the
++// SEGA Seamic above all) is driven by the pad the player already uses, and
++// with nothing attached GetDeviceBindings() is empty and this is a no-op.
++void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad)
++{
++    if (!pad || port >= USB::NUM_PORTS || !VMManager::HasValidVM())
++        return;
++
++    for (const InputBindingInfo& bi : USB::GetDeviceBindings(port))
++    {
++        if (bi.generic_mapping == GenericInputBinding::Unknown)
++            continue;
++        if (bi.bind_type != InputBindingInfo::Type::Button &&
++            bi.bind_type != InputBindingInfo::Type::HalfAxis)
++            continue;
++
++        bool is_stick = false;
++        const u32 input = ARMSX2DS2InputForGeneric(bi.generic_mapping, &is_stick);
++        if (input == static_cast<u32>(-1))
++            continue;
++
++        const float value = is_stick ? pad->GetEffectiveInput(input) : (pad->GetRawInput(input) / 255.0f);
++        USB::SetDeviceBindValue(port, bi.bind_index, value);
++    }
++}
++
+ @implementation ARMSX2Bridge (Input)
+ 
+ + (void)setPadButton:(ARMSX2PadButton)button pressed:(BOOL)pressed {
+@@ -51,6 +123,10 @@
+         // Update touch state so PumpMessagesOnCPUThread doesn't override
+         if (idx < 64) g_touchPadState[idx] = pressed;
+     }
++
++    // An attached USB device (e.g. the Seamic) reads its buttons from the
++    // same pad state; forward the press it just landed.
++    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
+ }
+ 
+ + (void)setLeftStickX:(float)x Y:(float)y {
+@@ -71,6 +147,7 @@
+     g_touchPadState[PadDualshock2::Inputs::PAD_L_LEFT] = left > 0.01f;
+     g_touchPadState[PadDualshock2::Inputs::PAD_L_DOWN] = down > 0.01f;
+     g_touchPadState[PadDualshock2::Inputs::PAD_L_UP] = up > 0.01f;
++    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
+ }
+ 
+ + (void)setRightStickX:(float)x Y:(float)y {
+@@ -90,6 +167,7 @@
+     g_touchPadState[PadDualshock2::Inputs::PAD_R_LEFT] = left > 0.01f;
+     g_touchPadState[PadDualshock2::Inputs::PAD_R_DOWN] = down > 0.01f;
+     g_touchPadState[PadDualshock2::Inputs::PAD_R_UP] = up > 0.01f;
++    ARMSX2MirrorPadToUSB(static_cast<unsigned int>(ARMSX2TouchPadPort()), pad);
+ }
+ 
+ + (void)configureControllerMacroInputMask:(uint32_t)inputMask
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+Settings.mm b/platforms/ios/Bridge/ARMSX2Bridge+Settings.mm
+index aea314a..87e4788 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+Settings.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+Settings.mm
+@@ -2,9 +2,12 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #import "ARMSX2BridgeInternal.h"
++#import <AVFoundation/AVFoundation.h>
+ 
+ #include "Config.h"
++#include "USB/USB.h"
+ #include "VMManager.h"
++#include "common/Console.h"
+ #include "GameDatabase.h"
+ #include "pcsx2/MTGS.h"
+ #include "pcsx2/Host.h"
+@@ -426,4 +429,58 @@ extern "C" void ARMSX2_CaptureGraphicsHackState(void)
+     ARMSX2FlushINISave();
+ }
+ 
++// Sets the emulated USB device attached to a port (0 = USB1, 1 = USB2) by core
++// type name ("seamic", "None", ...), through the same USB::SetConfigDevice the
++// other frontends use, then applies the per-device follow-up below. Takes
++// effect at the next boot; most games only look for USB devices while booting.
+++ (void)setUSBDevice:(nonnull NSString *)type forPort:(NSInteger)port
++{
++    if (!ARMSX2HasBaseSettings() || port < 0 || port >= USB::NUM_PORTS)
++        return;
++    const std::string typeName = type.UTF8String ? type.UTF8String : "None";
++    ARMSX2EditBaseSettings([&](SettingsInterface& si) {
++        USB::SetConfigDevice(si, static_cast<u32>(port), typeName.c_str());
++    });
++    [self applyUSBDeviceSettingsForPort:port];
++}
++
++// Follow-up for the device currently configured on a port. The Seamic embeds a
++// microphone whose input source the core reads from seamic_input_device_name;
++// with no name seeded, device creation used to fail outright (and on iOS would
++// have nothing to open anyway). Seed the AVAudioEngine backend's default
++// marker, the role "cubeb_default" plays for SingStar on Android, and ask for
++// record permission now, while the user is looking at the setting, instead of
++// mid-game when the mic stream first opens.
+++ (void)applyUSBDeviceSettingsForPort:(NSInteger)port
++{
++    if (!ARMSX2HasBaseSettings() || port < 0 || port >= USB::NUM_PORTS)
++        return;
++    bool isSeamic = false;
++    ARMSX2EditBaseSettings([&](SettingsInterface& si) {
++        const u32 p = static_cast<u32>(port);
++        isSeamic = (USB::GetConfigDevice(si, p) == "seamic");
++        if (isSeamic && !USB::ConfigKeyExists(si, p, "seamic", "input_device_name"))
++            si.SetStringValue(USB::GetConfigSection(static_cast<int>(p)).c_str(),
++                "seamic_input_device_name", "ios_default");
++    });
++    Host::CommitBaseSettingChanges();
++    if (isSeamic)
++        [self requestMicrophonePermission];
++}
++
++// Asks for record permission; the answer only decides whether the Seamic's mic
++// hears the player or silence, so it is logged, not surfaced as an error.
+++ (void)requestMicrophonePermission
++{
++    if (@available(iOS 17.0, *)) {
++        [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
++            Console.WriteLn("[iOS] Microphone permission %s.", granted ? "granted" : "denied");
++        }];
++    } else {
++        [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
++            Console.WriteLn("[iOS] Microphone permission %s.", granted ? "granted" : "denied");
++        }];
++    }
++}
++
+ @end
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge.h b/platforms/ios/Bridge/ARMSX2Bridge.h
+index 1037e51..c1f87d3 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge.h
++++ b/platforms/ios/Bridge/ARMSX2Bridge.h
+@@ -247,6 +247,13 @@ typedef void (^ARMSX2RetroAchievementsCompletion)(BOOL success, NSString * _Nonn
+ + (void)applyGraphicsSettingsNow;
+ + (void)flushINISettings;
+ 
++// Emulated USB device selection (port 0 = USB1, 1 = USB2) by core type name,
++// e.g. "seamic" for the SEGA Seamic. setUSBDevice also seeds the device's
++// follow-up settings and, for the Seamic, asks for microphone permission.
+++ (void)setUSBDevice:(nonnull NSString *)type forPort:(NSInteger)port;
+++ (void)applyUSBDeviceSettingsForPort:(NSInteger)port;
+++ (void)requestMicrophonePermission;
++
+ // What the running game is actually using for each upscaling hack, keyed by INI key.
+ // Each entry has "effective", "reason" (ARMSX2GraphicsHackReason) and "pinned". The
+ // masks and the GameDB sit between the INI and the renderer, so this is the only way
+diff --git a/platforms/ios/Info.plist.in b/platforms/ios/Info.plist.in
+index 9ae51ac..bb4b337 100644
+--- a/platforms/ios/Info.plist.in
++++ b/platforms/ios/Info.plist.in
+@@ -347,6 +347,8 @@
+     <string>ARMSX2 uses local network access for PS2 online play through DEV9 sockets.</string>
+     <key>NSMotionUsageDescription</key>
+     <string>ARMSX2 uses device motion to control the emulated right analog stick when Gyroscope Camera is enabled.</string>
++    <key>NSMicrophoneUsageDescription</key>
++    <string>ARMSX2 uses the microphone for games played with the SEGA Seamic controller (Seaman and Seaman 2), so you can talk to the characters in the game.</string>
+     <key>UILaunchScreen</key>
+     <dict/>
+     <key>UIUserInterfaceStyle</key>
+diff --git a/platforms/ios/Runtime/HostImpls.mm b/platforms/ios/Runtime/HostImpls.mm
+index 7ac47a9..1c1cf70 100644
+--- a/platforms/ios/Runtime/HostImpls.mm
++++ b/platforms/ios/Runtime/HostImpls.mm
+@@ -350,8 +350,16 @@ namespace Host
+                 // controls play as: with touch on Player 2, Player 1's
+                 // controller is somebody else and must clear normally.
+                 ARMSX2ApplyIOSGamepadInput(gamepad_index, gamepad, gamepad_pad, pad_slot == ARMSX2TouchPadUnifiedSlot());
++
++                // Physical pads reach an attached USB device (e.g. the Seamic)
++                // through the same mirror the touch setters feed.
++                ARMSX2MirrorPadToUSB(pad_slot, gamepad_pad);
+             }
+         }
++
++        // The touch pad (and the simulator keyboard merged into it above)
++        // reaches the USB device on its port the same way.
++        ARMSX2MirrorPadToUSB(ARMSX2TouchPadPort(), pad);
+     }
+     std::string TranslatePluralToString(const char*, const char* msg, const char*, int count)
+     {
+diff --git a/platforms/ios/Runtime/IOSRuntime.h b/platforms/ios/Runtime/IOSRuntime.h
+index 440c2e0..379280c 100644
+--- a/platforms/ios/Runtime/IOSRuntime.h
++++ b/platforms/ios/Runtime/IOSRuntime.h
+@@ -130,6 +130,10 @@ void ARMSX2ApplyPendingGamepadRumble(unsigned int gamepad_index);
+ struct PadBase;
+ void ARMSX2ApplyIOSGamepadInput(unsigned int gamepad_index, struct SDL_Gamepad* gamepad,
+                                 PadBase* pad, bool preserve_touch);
++// Forwards a pad's current state to the USB device attached to the same port
++// (the SEGA Seamic reads its buttons this way). No-op when nothing is attached.
++// Defined in ARMSX2Bridge+Input.mm.
++void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad);
+ void ARMSX2InstallNativeGamepadDpadObserversOnMain();
+ void ARMSX2ConfigureControllerMacroInput(u32 input_mask, u32 modifier_mask);
+ void ARMSX2ConsumeControllerMacroInput(u32 input_mask);
+diff --git a/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift b/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
+index f42a689..71b818c 100644
+--- a/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
++++ b/platforms/ios/Swift/Controls/VirtualPadSettingsView.swift
+@@ -86,6 +86,14 @@ struct VirtualPadSettingsView: View {
+                     .font(.caption)
+                     .foregroundStyle(.secondary)
+ 
++                controllerPicker(settings.localized("USB Port 1 Device"), selection: Bindable(settings.controller).usbPort1Device, options: [
++                    ("None", settings.localized("None")),
++                    ("seamic", settings.localized("SEGA Seamic")),
++                ])
++                Text(settings.localized("Connects a virtual SEGA Seamic microphone controller to USB port 1, which Seaman and Seaman 2 require. The pad and touch controls drive its buttons, and the iPad microphone provides its voice input. Restart the game to apply."))
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++
+                 controllerToggle(settings.localized("Hide Virtual Pad When Controller Is Connected"), isOn: Bindable(settings.controller).autoHideVirtualPadWhenControllerConnected)
+                 Text(settings.localized("Automatically hides the on-screen controls while an external controller is connected."))
+                     .font(.caption)
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Controller.swift b/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
+index 08ba6b2..a57fd6c 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Controller.swift
+@@ -146,6 +146,13 @@ extension SettingsStore.Controller {
+         section: "ARMSX2iOS/Gamepad", key: "TouchPadPlayer", default: 0,
+         suppressible: false,
+         codec: .int)
++    // The core's own USB device key, not an ARMSX2iOS one: USB1/Type is what
++    // Pcsx2Config reads at boot. Written through the bridge (see the property),
++    // this config only carries the load and the default.
++    static let _usbPort1DeviceConfig = Setting<String>(
++        section: "USB1", key: "Type", default: "None",
++        suppressible: false,
++        codec: .string)
+     static let _swapControllerPortsConfig = Setting<Bool>(
+         section: "ARMSX2iOS/Gamepad", key: "SwapControllerPorts", default: false,
+         suppressible: false,
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift b/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
+index 4ca2f75..61f2405 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Defaults.swift
+@@ -281,6 +281,7 @@ extension SettingsStore {
+         appLanguage = .system
+         controller.controllerMultitapMode = 0
+         controller.touchPadPlayer = 0
++        controller.usbPort1Device = "None"
+         controller.swapControllerPorts = false
+         controller.resetControllerMacros()
+         autoOpenStikDebug = false
+diff --git a/platforms/ios/Swift/Settings/SettingsStoreController.swift b/platforms/ios/Swift/Settings/SettingsStoreController.swift
+index 10d09c3..b0b2937 100644
+--- a/platforms/ios/Swift/Settings/SettingsStoreController.swift
++++ b/platforms/ios/Swift/Settings/SettingsStoreController.swift
+@@ -159,6 +159,16 @@ extension SettingsStore {
+         }
+         var controllerMultitapMode: Int = 0 { didSet { commit(Self._controllerMultitapModeConfig, controllerMultitapMode) } }
+         var touchPadPlayer: Int = 0 { didSet { commit(Self._touchPadPlayerConfig, touchPadPlayer) } }
++        var usbPort1Device: String = "None" {
++            didSet {
++                // Not a plain commit: the bridge writes USB1/Type through the
++                // core's USB::SetConfigDevice and follows up per device —
++                // seeding the Seamic's microphone source and asking for record
++                // permission when the Seamic is selected.
++                guard !suppressINIWrites else { return }
++                ARMSX2Bridge.setUSBDevice(usbPort1Device, forPort: 0)
++            }
++        }
+         var swapControllerPorts: Bool = false { didSet { commit(Self._swapControllerPortsConfig, swapControllerPorts) } }
+         var controllerMacroQuickMenu = ControllerMacroAction.quickMenu.defaultBinding {
+             didSet { commit(Self._controllerMacroQuickMenuConfig, controllerMacroQuickMenu) }
+@@ -213,6 +223,7 @@ extension SettingsStore {
+             invertRightStickY = Self._invertRightStickYConfig.load()
+             controllerMultitapMode = Self._controllerMultitapModeConfig.load()
+             touchPadPlayer = Self._touchPadPlayerConfig.load()
++            usbPort1Device = Self._usbPort1DeviceConfig.load()
+             swapControllerPorts = Self._swapControllerPortsConfig.load()
+             if !Self._controllerMacroQuickMenuSelectPauseMigration.load() {
+                 if Self._controllerMacroQuickMenuConfig.load() == ControllerMacroBinding(first: .l3, second: .r3) {
+diff --git a/platforms/ios/assets/resources/Localizable.xcstrings b/platforms/ios/assets/resources/Localizable.xcstrings
+index aa3f81b..d1f1b6d 100644
+--- a/platforms/ios/assets/resources/Localizable.xcstrings
++++ b/platforms/ios/assets/resources/Localizable.xcstrings
+@@ -8416,6 +8416,17 @@
+         }
+       }
+     },
++    "Connects a virtual SEGA Seamic microphone controller to USB port 1, which Seaman and Seaman 2 require. The pad and touch controls drive its buttons, and the iPad microphone provides its voice input. Restart the game to apply." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "シーマンとシーマン2で必要なマイク付きコントローラー「シーマイク」を、USBポート1に仮想的に接続します。ボタン操作はパッドとタッチコントロールで、声はiPadのマイクで入力します。変更後はゲームを再起動してください。"
++          }
++        }
++      }
++    },
+     "Contrast" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -24943,6 +24954,17 @@
+         }
+       }
+     },
++    "SEGA Seamic" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "セガ シーマイク"
++          }
++        }
++      }
++    },
+     "Saturation" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -30677,6 +30699,17 @@
+         }
+       }
+     },
++    "USB Port 1 Device" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "USBポート1のデバイス"
++          }
++        }
++      }
++    },
+     "UltraWidescreen / NaturalVision" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/platforms/ios/scripts/tests/test_ios_localization_parity.py b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+index 21d394d..25cd2d7 100644
+--- a/platforms/ios/scripts/tests/test_ios_localization_parity.py
++++ b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+@@ -23,7 +23,7 @@ class TestLocalizationParity(unittest.TestCase):
+         self.assertEqual(data.get("version"), "1.1")
+         self.assertEqual(data.get("sourceLanguage"), "en")
+         self.assertIn("strings", data)
+-        self.assertEqual(len(data["strings"]), 783)
++        self.assertEqual(len(data["strings"]), 786)
+ 
+     def test_info_plist_cfbundlelocalizations(self):
+         self.assertTrue(INFO_PLIST_PATH.exists(), f"Missing {INFO_PLIST_PATH}")
