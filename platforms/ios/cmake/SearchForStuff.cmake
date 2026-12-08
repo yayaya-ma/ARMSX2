@@ -18,8 +18,10 @@
 #     lesser evil vs. duplicating security-sensitive libs under iOS. A future
 #     unify pass should fold these into the root 3rdparty/.
 #
-# iOS is METAL-ONLY: no OpenGL, no Vulkan, no shaderc (unlike Android, which
-# needs Vulkan + shaderc). There is also no oboe (Android audio) -- iOS uses
+# iOS defaults to Metal and has no OpenGL. Vulkan (MoltenVK) is opt-in via
+# ARMSX2_IOS_VULKAN in the top-level iOS CMakeLists.txt; when it is on, the
+# Vulkan stack below (headers + vendored shaderc) is sourced the same way
+# Android sources it. There is also no oboe (Android audio) -- iOS uses
 # CoreAudio via cubeb.
 #-------------------------------------------------------------------------------
 find_package(Git)
@@ -156,8 +158,49 @@ add_subdirectory("${ARMSX2_ROOT}/3rdparty/rapidjson" "${CMAKE_BINARY_DIR}/3rdpar
 add_subdirectory("${ARMSX2_ROOT}/3rdparty/discord-rpc" "${CMAKE_BINARY_DIR}/3rdparty/discord-rpc" EXCLUDE_FROM_ALL)
 add_subdirectory("${ARMSX2_ROOT}/3rdparty/freesurround" "${CMAKE_BINARY_DIR}/3rdparty/freesurround" EXCLUDE_FROM_ALL)
 
-# iOS is Metal-only: OpenGL and Vulkan are force-OFF by the top-level iOS
-# CMakeLists.txt, so glad/vulkan/shaderc are NOT built here (unlike Android).
+# OpenGL stays force-OFF on iOS, so glad is never built here. The Vulkan
+# stack is built only when the top-level iOS CMakeLists.txt turned USE_VULKAN
+# on (ARMSX2_IOS_VULKAN); it mirrors Android's sourcing exactly.
+if(USE_VULKAN)
+	# Vulkan headers: header-only INTERFACE target `vulkan-headers` (root tree).
+	add_subdirectory("${ARMSX2_ROOT}/3rdparty/vulkan" "${CMAKE_BINARY_DIR}/3rdparty/vulkan" EXCLUDE_FROM_ALL)
+
+	# VKLibretro.cpp (compiled whenever USE_VULKAN) needs libretro_vulkan.h.
+	add_subdirectory("${ARMSX2_ROOT}/3rdparty/libretro" "${CMAKE_BINARY_DIR}/3rdparty/libretro" EXCLUDE_FROM_ALL)
+
+	# shaderc — built from the Android-vendored sources, with the same option
+	# set Android's SearchForStuff uses. Its third_party sources (glslang,
+	# spirv-tools, spirv-headers) are NOT in git; they are fetched by
+	# shaderc's own sync script, so fail loudly and say how instead of
+	# stopping on a missing directory deep inside shaderc's CMake.
+	if(NOT EXISTS "${ARMSX2_ANDROID_VENDORED}/shaderc/third_party/glslang/CMakeLists.txt")
+		message(FATAL_ERROR
+			"Vulkan build: shaderc's third-party sources are missing. Fetch them once with:\n"
+			"  (cd platforms/android/app/src/main/cpp/3rdparty/shaderc && python3 utils/git-sync-deps)\n"
+			"or turn the Vulkan renderer off with -DARMSX2_IOS_VULKAN=OFF.")
+	endif()
+	set(SHADERC_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+	set(SHADERC_SKIP_TESTS ON CACHE BOOL "" FORCE)
+	set(SHADERC_SKIP_EXAMPLES ON CACHE BOOL "" FORCE)
+	set(SHADERC_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+	set(SHADERC_SKIP_COPYRIGHT_CHECK ON CACHE BOOL "" FORCE)
+	set(SHADERC_ENABLE_WERROR_COMPILE OFF CACHE BOOL "" FORCE)
+	set(SHADERC_THIRD_PARTY_ROOT_DIR "${ARMSX2_ANDROID_VENDORED}/shaderc/third_party" CACHE STRING "" FORCE)
+	# Lowercase to match the directories git-sync-deps actually creates; the
+	# PascalCase repo names only resolve on case-insensitive filesystems.
+	set(SHADERC_SPIRV_TOOLS_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/spirv-tools" CACHE STRING "" FORCE)
+	set(SHADERC_SPIRV_HEADERS_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/spirv-headers" CACHE STRING "" FORCE)
+	set(SHADERC_GLSLANG_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/glslang" CACHE STRING "" FORCE)
+	set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+	set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+	set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+	set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
+	set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+	set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+	set(SPIRV_TOOLS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+	add_subdirectory("${ARMSX2_ANDROID_VENDORED}/shaderc" "${CMAKE_BINARY_DIR}/3rdparty/shaderc" EXCLUDE_FROM_ALL)
+	set(SHADERC_INCLUDE_DIR "${ARMSX2_ANDROID_VENDORED}/shaderc/libshaderc/include")
+endif()
 
 add_subdirectory("${ARMSX2_ROOT}/3rdparty/cubeb" "${CMAKE_BINARY_DIR}/3rdparty/cubeb" EXCLUDE_FROM_ALL)
 disable_compiler_warnings_for_target(cubeb)

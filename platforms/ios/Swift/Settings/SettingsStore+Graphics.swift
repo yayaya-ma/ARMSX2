@@ -43,6 +43,11 @@ extension SettingsStore {
         switch value {
         case 17, 13, 11:
             return value
+        case 14:
+            // Vulkan (14) is a desktop value in builds without the renderer
+            // and corrects to Metal like any other; in builds that contain
+            // GSDeviceVK it is a real choice and survives.
+            return ARMSX2Bridge.isVulkanRendererAvailable() ? value : 17
         default:
             return 17
         }

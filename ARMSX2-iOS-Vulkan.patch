@@ -1,0 +1,506 @@
+diff --git a/common/DynamicLibrary.cpp b/common/DynamicLibrary.cpp
+index d63bd8b..7749a95 100644
+--- a/common/DynamicLibrary.cpp
++++ b/common/DynamicLibrary.cpp
+@@ -114,6 +114,19 @@ bool DynamicLibrary::Open(const char* filename, Error* error)
+ 						return true;
+ 					}
+ 				}
++
++				// iOS/tvOS bundles have no Contents directory; their frameworks
++				// sit directly in <bundle>/Frameworks.
++				std::string ios_frameworks_path = fmt::format("{}/Frameworks/{}", bundle_path.value(), filename);
++				if (FileSystem::FileExists(ios_frameworks_path.c_str()))
++				{
++					m_handle = dlopen(ios_frameworks_path.c_str(), RTLD_NOW);
++					if (m_handle)
++					{
++						Error::Clear(error);
++						return true;
++					}
++				}
+ 			}
+ 		}
+ #endif
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 01210c6..de8c0cc 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -212,6 +212,16 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
+ 	if (!SelectInstanceExtensions(&enabled_extensions, wi, oe, enable_debug_utils))
+ 		return VK_NULL_HANDLE;
+ 
++#ifdef __APPLE__
++	// A portability implementation (MoltenVK) may only be enumerated when the
++	// instance asks for it; SelectInstanceExtensions enabled the extension
++	// when the driver advertised it.
++	const bool enumerate_portability =
++		std::any_of(enabled_extensions.begin(), enabled_extensions.end(), [](const char* name) {
++			return std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
++		});
++#endif
++
+ 	VkApplicationInfo app_info = {};
+ 	app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+ 	app_info.pNext = nullptr;
+@@ -227,6 +237,10 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
+ 	instance_create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+ 	instance_create_info.pNext = nullptr;
+ 	instance_create_info.flags = 0;
++#ifdef __APPLE__
++	if (enumerate_portability)
++		instance_create_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
++#endif
+ 	instance_create_info.pApplicationInfo = &app_info;
+ 	instance_create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
+ 	instance_create_info.ppEnabledExtensionNames = enabled_extensions.data();
+@@ -323,6 +337,12 @@ bool GSDeviceVK::SelectInstanceExtensions(ExtensionList* extension_list, const W
+ 	// Needed for exclusive fullscreen control.
+ 	SupportsExtension(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, false);
+ 
++#ifdef __APPLE__
++	// MoltenVK is a portability implementation: without this extension its
++	// physical devices stay hidden when a loader does the enumerating.
++	SupportsExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, false);
++#endif
++
+ 	return true;
+ }
+ 
+@@ -556,6 +576,12 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list)
+ 			return false;
+ 	}
+ 
++#ifdef __APPLE__
++	// The portability spec requires VK_KHR_portability_subset to be enabled
++	// whenever the physical device advertises it (MoltenVK does).
++	SupportsExtension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, false);
++#endif
++
+ 	// Optional now (was required). Enabled when present; CreateDevice decides
+ 	// whether to actually use it (never on Mali — driver bug) or fall back.
+ 	m_optional_extensions.vk_khr_push_descriptor = SupportsExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, false);
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKLoader.cpp b/pcsx2/GS/Renderers/Vulkan/VKLoader.cpp
+index 417fe95..7e6b630 100644
+--- a/pcsx2/GS/Renderers/Vulkan/VKLoader.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/VKLoader.cpp
+@@ -212,8 +212,12 @@ bool Vulkan::LoadVulkanLibrary(Error* error)
+ 	char* libvulkan_env = getenv("LIBVULKAN_PATH");
+ 	if (libvulkan_env)
+ 		s_vulkan_library.Open(libvulkan_env, error);
++	// MoltenVK no longer ships an iOS libMoltenVK.dylib; the dynamic build is
++	// the framework binary, so try the bundled framework path as well (the
++	// DynamicLibrary bundle search resolves it inside the app's Frameworks).
+ 	if (!s_vulkan_library.IsOpen() &&
+-		!s_vulkan_library.Open(DynamicLibrary::GetVersionedFilename("MoltenVK").c_str(), error))
++		!s_vulkan_library.Open(DynamicLibrary::GetVersionedFilename("MoltenVK").c_str(), error) &&
++		!s_vulkan_library.Open("MoltenVK.framework/MoltenVK", error))
+ 	{
+ 		return false;
+ 	}
+diff --git a/platforms/ios/.gitignore b/platforms/ios/.gitignore
+index 7135113..90339d0 100644
+--- a/platforms/ios/.gitignore
++++ b/platforms/ios/.gitignore
+@@ -15,3 +15,6 @@ log.txt
+ *.log
+ 
+ macos
++
++# Fetched by scripts/fetch-moltenvk.sh (pinned release tarball, not vendored)
++3rdparty/MoltenVK/
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+VM.mm b/platforms/ios/Bridge/ARMSX2Bridge+VM.mm
+index 57510bb..74e222e 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+VM.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+VM.mm
+@@ -33,6 +33,16 @@
+     ARMSX2_PrepareGameRenderViewForCurrentRenderer("swift_preboot");
+ }
+ 
+++ (BOOL)isVulkanRendererAvailable {
++    // ARMSX2_HAS_VULKAN is defined on the app target by CMakeLists.txt when
++    // the prebuilt core was configured with the Vulkan renderer in it.
++#ifdef ARMSX2_HAS_VULKAN
++    return YES;
++#else
++    return NO;
++#endif
++}
++
+ + (void)requestVMStop {
+     s_requestVMStop.store(true);
+     NSLog(@"[ARMSX2Bridge] VM stop requested");
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge.h b/platforms/ios/Bridge/ARMSX2Bridge.h
+index c1f87d3..394954c 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge.h
++++ b/platforms/ios/Bridge/ARMSX2Bridge.h
+@@ -159,6 +159,9 @@ typedef void (^ARMSX2RetroAchievementsCompletion)(BOOL success, NSString * _Nonn
+ // Game render view (for UIViewRepresentable)
+ + (nonnull UIView *)gameRenderView;
+ + (void)prepareGameRenderViewForCurrentRenderer;
++// Whether this build contains the Vulkan renderer (the settings UI hides
++// what the core does not have, like the librashader capability query).
+++ (BOOL)isVulkanRendererAvailable;
+ 
+ // VM control
+ + (void)requestVMStop;
+diff --git a/platforms/ios/CMakeLists.txt b/platforms/ios/CMakeLists.txt
+index aacb3d2..249435e 100644
+--- a/platforms/ios/CMakeLists.txt
++++ b/platforms/ios/CMakeLists.txt
+@@ -54,7 +54,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+ 	set(ARMSX2_OSX_SDK "${CMAKE_OSX_SYSROOT}")
+ 	set(CMAKE_OSX_ARCHITECTURES "arm64")
+ 	set(USE_OPENGL OFF CACHE BOOL "Enable OpenGL renderer" FORCE)
+-	set(USE_VULKAN OFF CACHE BOOL "Enable Vulkan renderer" FORCE)
++	# Vulkan (MoltenVK) is opt-in: scripts/build-ios-core.sh passes
++	# -DARMSX2_IOS_VULKAN=ON, which is what the shipping builds use. Metal stays
++	# the default renderer at run time either way (GSUtil::GetPreferredRenderer
++	# resolves Auto to Metal on Apple, and the settings default is Metal); this
++	# only controls whether GSDeviceVK is compiled in next to GSDeviceMTL.
++	option(ARMSX2_IOS_VULKAN "Build the Vulkan renderer (MoltenVK) alongside Metal" OFF)
++	if(ARMSX2_IOS_VULKAN)
++		set(USE_VULKAN ON CACHE BOOL "Enable Vulkan renderer" FORCE)
++		# The vendored shaderc is linked straight into the core (see
++		# SearchForStuff), so pcsx2/CMakeLists.txt must not also go looking for
++		# a Shaderc::shaderc_shared to link. Same switch the Android app sets.
++		set(ARMSX2_USE_BUNDLED_SHADERC ON CACHE BOOL "" FORCE)
++	else()
++		set(USE_VULKAN OFF CACHE BOOL "Enable Vulkan renderer" FORCE)
++	endif()
+ 	set(SDL_OPENGL OFF CACHE BOOL "Enable SDL OpenGL support" FORCE)
+ 	set(SDL_OPENGLES OFF CACHE BOOL "Enable SDL OpenGL ES support" FORCE)
+ 	# iOS uses its own SwiftUI frontend, not the desktop Qt GUI or test harnesses.
+@@ -158,6 +172,15 @@ if(ARMSX2_CORE_ONLY)
+ 		target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAS_LSFG=1)
+ 	endif()
+ 
++	# Vulkan's shader compiler is linked into the core the same way librashader
++	# is: VKShaderCache calls shaderc directly (ARMSX2_LINK_SHADERC selects its
++	# direct-call path, as on Android) because there is no system libshaderc to
++	# dlopen on iOS. The `shaderc` target itself comes from SearchForStuff.
++	if(USE_VULKAN)
++		target_link_libraries(PCSX2_FLAGS INTERFACE shaderc)
++		target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_LINK_SHADERC=1)
++	endif()
++
+ 	# write_svnrev_h only runs at configure; this keeps the core's banner on the commit being built.
+ 	add_custom_target(armsx2_svnrev ALL
+ 		BYPRODUCTS "${CMAKE_BINARY_DIR}/common/include/svnrev.h"
+@@ -222,6 +245,7 @@ if(ARMSX2_CORE_ONLY)
+ 	endif()
+ 	file(WRITE "${CMAKE_BINARY_DIR}/armsx2-core.cmake"
+ 		"set(ARMSX2_HAVE_LIBRASHADER \"${ARMSX2_HAVE_LIBRASHADER}\")\n"
++		"set(ARMSX2_HAVE_VULKAN \"${USE_VULKAN}\")\n"
+ 		"set(ARMSX2_LIBRASHADER_LIB \"${ARMSX2_LIBRASHADER_LIB}\")\n"
+ 		"set(ARMSX2_LIBRASHADER_INCLUDE \"${ARMSX2_LIBRASHADER_INCLUDE}\")\n"
+ 		"set(ARMSX2_ANDROID_VENDORED \"${ARMSX2_ANDROID_VENDORED}\")\n"
+@@ -513,6 +537,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+ 		target_compile_definitions(ARMSX2iOS PRIVATE ARMSX2_HAS_LIBRASHADER=1)
+ 	endif()
+ 
++	if(ARMSX2_HAVE_VULKAN)
++		# Same split as librashader: the settings UI asks the bridge whether the
++		# Vulkan renderer exists in this build before offering it.
++		target_compile_definitions(ARMSX2iOS PRIVATE ARMSX2_HAS_VULKAN=1)
++
++		# VKLoader dlopens MoltenVK at run time; embed the dynamic framework
++		# fetched by scripts/fetch-moltenvk.sh so the loader's bundle Frameworks
++		# search finds it. Device builds only — the fetched xcframework slice is
++		# ios-arm64. A missing framework does not fail the build: Vulkan then
++		# fails to load at run time and Metal keeps working.
++		set(ARMSX2_MOLTENVK_FRAMEWORK "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/MoltenVK/MoltenVK.framework")
++		if(ARMSX2_REAL_DEVICE AND EXISTS "${ARMSX2_MOLTENVK_FRAMEWORK}")
++			target_sources(ARMSX2iOS PRIVATE "${ARMSX2_MOLTENVK_FRAMEWORK}")
++			set_source_files_properties("${ARMSX2_MOLTENVK_FRAMEWORK}" PROPERTIES
++				MACOSX_PACKAGE_LOCATION Frameworks
++				XCODE_FILE_ATTRIBUTES "CodeSignOnCopy")
++		else()
++			message(WARNING "This core was built with Vulkan but no MoltenVK.framework was found at ${ARMSX2_MOLTENVK_FRAMEWORK}; run platforms/ios/scripts/fetch-moltenvk.sh. The app will build, but the Vulkan renderer cannot load.")
++		endif()
++	endif()
++
+ 	add_custom_target(armsx2_core
+ 		COMMAND ${CMAKE_COMMAND} -E env ARMSX2_CMAKE=${CMAKE_COMMAND} ARMSX2_NINJA=${ARMSX2_NINJA}
+ 			ARMSX2_APP_LIBRASHADER=${ARMSX2_HAVE_LIBRASHADER}
+diff --git a/platforms/ios/Runtime/HostImpls.mm b/platforms/ios/Runtime/HostImpls.mm
+index 1c1cf70..184fa2b 100644
+--- a/platforms/ios/Runtime/HostImpls.mm
++++ b/platforms/ios/Runtime/HostImpls.mm
+@@ -38,6 +38,7 @@
+ #include "pcsx2/Input/InputManager.h"
+ 
+ #import <UIKit/UIKit.h>
++#import <QuartzCore/QuartzCore.h>
+ 
+ #include "IOSRuntime.h"
+ 
+@@ -681,25 +682,41 @@ namespace CocoaTools {
+     std::optional<std::string> GetBundlePath() { return std::string([[NSBundle mainBundle].bundlePath UTF8String]); }
+ 
+     bool CreateMetalLayer(WindowInfo* wi) {
+-        if (!Host::g_sdl_window) return false;
+-
+         // Already have one
+         if (wi->surface_handle) return true;
+ 
+-        // Create the Metal view
+-        SDL_MetalView view = SDL_Metal_CreateView(Host::g_sdl_window);
+-        if (!view) {
+-            Console.Error("SDL_Metal_CreateView failed: %s", SDL_GetError());
++        // The contract (see common/CocoaTools.mm) is that surface_handle is
++        // the CAMetalLayer itself: VKSwapChain hands it straight to
++        // vkCreateMetalSurfaceEXT for the Vulkan renderer. The render view is
++        // CAMetalLayer-backed, so take its layer -- retained, like the macOS
++        // implementation, because the swapchain outlives this call.
++        // (The previous body stored an SDL_MetalView here instead; nothing
++        // could call it while the Vulkan renderer was compiled out.)
++        __block void* layer = nullptr;
++        void (^fetchLayer)(void) = ^{
++            UIView* view = (__bridge UIView*)wi->window_handle;
++            if (!view) view = g_gameRenderView;
++            CALayer* backing = view ? [view layer] : nil;
++            if ([backing isKindOfClass:[CAMetalLayer class]])
++                layer = (__bridge_retained void*)backing;
++        };
++        if ([NSThread isMainThread]) {
++            fetchLayer();
++        } else {
++            dispatch_sync(dispatch_get_main_queue(), fetchLayer);
++        }
++        if (!layer) {
++            Console.Error("CocoaTools::CreateMetalLayer: render view has no CAMetalLayer");
+             return false;
+         }
+ 
+-        wi->surface_handle = view; // Store view handle to destroy later
++        wi->surface_handle = layer;
+         return true;
+     }
+ 
+     void DestroyMetalLayer(WindowInfo* wi) {
+         if (wi->surface_handle) {
+-            SDL_Metal_DestroyView((SDL_MetalView)wi->surface_handle);
++            CFRelease(wi->surface_handle);
+             wi->surface_handle = nullptr;
+         }
+     }
+diff --git a/platforms/ios/Swift/Settings/GraphicsSettingsView.swift b/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
+index 6eb0f7b..fc44d42 100644
+--- a/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
++++ b/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
+@@ -142,6 +142,11 @@ struct GraphicsSettingsView: View {
+                         .font(.caption)
+                         .foregroundStyle(.orange)
+                 }
++                if settings.renderer == 14 {
++                    Text(settings.localized("Vulkan runs through MoltenVK and is experimental on iOS. If a game does not start, switch back to Metal and restart."))
++                        .font(.caption)
++                        .foregroundStyle(.secondary)
++                }
+ #endif
+ 
+                 Button(role: .destructive) {
+diff --git a/platforms/ios/Swift/Settings/SettingsOptions.swift b/platforms/ios/Swift/Settings/SettingsOptions.swift
+index 192c35c..28b6d57 100644
+--- a/platforms/ios/Swift/Settings/SettingsOptions.swift
++++ b/platforms/ios/Swift/Settings/SettingsOptions.swift
+@@ -37,6 +37,11 @@ enum SettingsOptions {
+     static let renderer: [(id: Int, title: String)] = {
+         var options: [(id: Int, title: String)] = [(17, "Metal (Hardware)")]
+ #if !targetEnvironment(macCatalyst)
++        // Only in builds whose core contains GSDeviceVK; the bridge answers
++        // for the build, like the librashader capability query.
++        if ARMSX2Bridge.isVulkanRendererAvailable() {
++            options.append((14, "Vulkan (Hardware)"))
++        }
+         options.append((13, "Software"))
+         options.append((11, "Null (No Output)"))
+ #endif
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+index 3a2eaa1..5ac8d2c 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+@@ -43,6 +43,11 @@ extension SettingsStore {
+         switch value {
+         case 17, 13, 11:
+             return value
++        case 14:
++            // Vulkan (14) is a desktop value in builds without the renderer
++            // and corrects to Metal like any other; in builds that contain
++            // GSDeviceVK it is a real choice and survives.
++            return ARMSX2Bridge.isVulkanRendererAvailable() ? value : 17
+         default:
+             return 17
+         }
+diff --git a/platforms/ios/cmake/BuildParameters.cmake b/platforms/ios/cmake/BuildParameters.cmake
+index e828ce4..980393f 100644
+--- a/platforms/ios/cmake/BuildParameters.cmake
++++ b/platforms/ios/cmake/BuildParameters.cmake
+@@ -18,9 +18,10 @@ option(POSITION_INDEPENDENT_CODE "Generate position-independent code. It is reco
+ #-------------------------------------------------------------------------------
+ # Graphical option
+ #-------------------------------------------------------------------------------
+-# iOS uses Metal; OpenGL is force-disabled by the top-level iOS CMakeLists.txt
+-# (USE_OPENGL OFF). Vulkan is also off (Metal-only). Keep the options declared
+-# here for parity with the core's expectations, but they are OFF on iOS.
++# iOS renders with Metal by default; OpenGL is force-disabled by the top-level
++# iOS CMakeLists.txt (USE_OPENGL OFF). Vulkan (MoltenVK) is gated there too, on
++# ARMSX2_IOS_VULKAN, and is ON in the scripted builds. Keep the options
++# declared here for parity with the core's expectations.
+ if(NOT APPLE)
+ 	option(USE_OPENGL "Enable OpenGL GS renderer" ON)
+ endif()
+diff --git a/platforms/ios/cmake/SearchForStuff.cmake b/platforms/ios/cmake/SearchForStuff.cmake
+index 783a732..3ba9c55 100644
+--- a/platforms/ios/cmake/SearchForStuff.cmake
++++ b/platforms/ios/cmake/SearchForStuff.cmake
+@@ -18,8 +18,10 @@
+ #     lesser evil vs. duplicating security-sensitive libs under iOS. A future
+ #     unify pass should fold these into the root 3rdparty/.
+ #
+-# iOS is METAL-ONLY: no OpenGL, no Vulkan, no shaderc (unlike Android, which
+-# needs Vulkan + shaderc). There is also no oboe (Android audio) -- iOS uses
++# iOS defaults to Metal and has no OpenGL. Vulkan (MoltenVK) is opt-in via
++# ARMSX2_IOS_VULKAN in the top-level iOS CMakeLists.txt; when it is on, the
++# Vulkan stack below (headers + vendored shaderc) is sourced the same way
++# Android sources it. There is also no oboe (Android audio) -- iOS uses
+ # CoreAudio via cubeb.
+ #-------------------------------------------------------------------------------
+ find_package(Git)
+@@ -156,8 +158,49 @@ add_subdirectory("${ARMSX2_ROOT}/3rdparty/rapidjson" "${CMAKE_BINARY_DIR}/3rdpar
+ add_subdirectory("${ARMSX2_ROOT}/3rdparty/discord-rpc" "${CMAKE_BINARY_DIR}/3rdparty/discord-rpc" EXCLUDE_FROM_ALL)
+ add_subdirectory("${ARMSX2_ROOT}/3rdparty/freesurround" "${CMAKE_BINARY_DIR}/3rdparty/freesurround" EXCLUDE_FROM_ALL)
+ 
+-# iOS is Metal-only: OpenGL and Vulkan are force-OFF by the top-level iOS
+-# CMakeLists.txt, so glad/vulkan/shaderc are NOT built here (unlike Android).
++# OpenGL stays force-OFF on iOS, so glad is never built here. The Vulkan
++# stack is built only when the top-level iOS CMakeLists.txt turned USE_VULKAN
++# on (ARMSX2_IOS_VULKAN); it mirrors Android's sourcing exactly.
++if(USE_VULKAN)
++	# Vulkan headers: header-only INTERFACE target `vulkan-headers` (root tree).
++	add_subdirectory("${ARMSX2_ROOT}/3rdparty/vulkan" "${CMAKE_BINARY_DIR}/3rdparty/vulkan" EXCLUDE_FROM_ALL)
++
++	# VKLibretro.cpp (compiled whenever USE_VULKAN) needs libretro_vulkan.h.
++	add_subdirectory("${ARMSX2_ROOT}/3rdparty/libretro" "${CMAKE_BINARY_DIR}/3rdparty/libretro" EXCLUDE_FROM_ALL)
++
++	# shaderc — built from the Android-vendored sources, with the same option
++	# set Android's SearchForStuff uses. Its third_party sources (glslang,
++	# spirv-tools, spirv-headers) are NOT in git; they are fetched by
++	# shaderc's own sync script, so fail loudly and say how instead of
++	# stopping on a missing directory deep inside shaderc's CMake.
++	if(NOT EXISTS "${ARMSX2_ANDROID_VENDORED}/shaderc/third_party/glslang/CMakeLists.txt")
++		message(FATAL_ERROR
++			"Vulkan build: shaderc's third-party sources are missing. Fetch them once with:\n"
++			"  (cd platforms/android/app/src/main/cpp/3rdparty/shaderc && python3 utils/git-sync-deps)\n"
++			"or turn the Vulkan renderer off with -DARMSX2_IOS_VULKAN=OFF.")
++	endif()
++	set(SHADERC_SKIP_INSTALL ON CACHE BOOL "" FORCE)
++	set(SHADERC_SKIP_TESTS ON CACHE BOOL "" FORCE)
++	set(SHADERC_SKIP_EXAMPLES ON CACHE BOOL "" FORCE)
++	set(SHADERC_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
++	set(SHADERC_SKIP_COPYRIGHT_CHECK ON CACHE BOOL "" FORCE)
++	set(SHADERC_ENABLE_WERROR_COMPILE OFF CACHE BOOL "" FORCE)
++	set(SHADERC_THIRD_PARTY_ROOT_DIR "${ARMSX2_ANDROID_VENDORED}/shaderc/third_party" CACHE STRING "" FORCE)
++	# Lowercase to match the directories git-sync-deps actually creates; the
++	# PascalCase repo names only resolve on case-insensitive filesystems.
++	set(SHADERC_SPIRV_TOOLS_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/spirv-tools" CACHE STRING "" FORCE)
++	set(SHADERC_SPIRV_HEADERS_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/spirv-headers" CACHE STRING "" FORCE)
++	set(SHADERC_GLSLANG_DIR "${SHADERC_THIRD_PARTY_ROOT_DIR}/glslang" CACHE STRING "" FORCE)
++	set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
++	set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
++	set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
++	set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
++	set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
++	set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
++	set(SPIRV_TOOLS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
++	add_subdirectory("${ARMSX2_ANDROID_VENDORED}/shaderc" "${CMAKE_BINARY_DIR}/3rdparty/shaderc" EXCLUDE_FROM_ALL)
++	set(SHADERC_INCLUDE_DIR "${ARMSX2_ANDROID_VENDORED}/shaderc/libshaderc/include")
++endif()
+ 
+ add_subdirectory("${ARMSX2_ROOT}/3rdparty/cubeb" "${CMAKE_BINARY_DIR}/3rdparty/cubeb" EXCLUDE_FROM_ALL)
+ disable_compiler_warnings_for_target(cubeb)
+diff --git a/platforms/ios/scripts/build-ios-core.sh b/platforms/ios/scripts/build-ios-core.sh
+index 4a8256b..f6cf5e0 100755
+--- a/platforms/ios/scripts/build-ios-core.sh
++++ b/platforms/ios/scripts/build-ios-core.sh
+@@ -79,6 +79,11 @@ ARGS=(
+ 	# so a future Vulkan-enabled iOS core build gets LSFG with no further wiring;
+ 	# see the ARMSX2_ENABLE_LSFG block in platforms/ios/CMakeLists.txt.
+ 	-DARMSX2_ENABLE_LSFG=ON
++	# Vulkan renderer (MoltenVK) next to Metal. Needs shaderc's third-party
++	# sources, which are not in git; SearchForStuff stops with the fetch
++	# command when they are missing (CI runs it before this script). LSFG
++	# above rides on this: its sources sit inside the USE_VULKAN gate.
++	-DARMSX2_IOS_VULKAN=ON
+ 	"${FLAGS[@]}"
+ )
+ # Ninja's own re-run of CMake keeps the cached values, so a changed flag here needs a configure.
+diff --git a/platforms/ios/scripts/fetch-moltenvk.sh b/platforms/ios/scripts/fetch-moltenvk.sh
+new file mode 100755
+index 0000000..59d6fdf
+--- /dev/null
++++ b/platforms/ios/scripts/fetch-moltenvk.sh
+@@ -0,0 +1,62 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++# Fetches the pinned MoltenVK release and stages its dynamic iOS framework at
++# 3rdparty/MoltenVK/MoltenVK.framework, where the app target in CMakeLists.txt
++# picks it up for embedding (VKLoader dlopens it at run time; nothing links
++# against it). Idempotent: a matching version stamp makes this a no-op.
++#
++# The download is checksum-verified the same way build-ios-ipa.sh verifies
++# rustup-init. To move to a newer MoltenVK, bump both values below with the
++# sha256 of the new MoltenVK-ios.tar.
++
++MOLTENVK_VERSION="v1.4.2"
++MOLTENVK_TAR_SHA256="b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1"
++MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-ios.tar"
++
++ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++DEST_DIR="$ROOT_DIR/3rdparty/MoltenVK"
++FRAMEWORK="$DEST_DIR/MoltenVK.framework"
++STAMP="$DEST_DIR/VERSION"
++
++if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$MOLTENVK_VERSION" ] && [ -f "$FRAMEWORK/MoltenVK" ]; then
++	echo "MoltenVK $MOLTENVK_VERSION already staged at $FRAMEWORK"
++	exit 0
++fi
++
++for tool in curl tar shasum; do
++	if ! command -v "$tool" >/dev/null 2>&1; then
++		echo "error: required tool '$tool' was not found." >&2
++		exit 1
++	fi
++done
++
++WORK_DIR="$(mktemp -d)"
++trap 'rm -rf "$WORK_DIR"' EXIT
++
++echo "Downloading MoltenVK $MOLTENVK_VERSION (MoltenVK-ios.tar)..."
++curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
++	"$MOLTENVK_URL" --output "$WORK_DIR/MoltenVK-ios.tar"
++
++actual_hash="$(shasum -a 256 "$WORK_DIR/MoltenVK-ios.tar" | awk '{print $1}')"
++if [ "$actual_hash" != "$MOLTENVK_TAR_SHA256" ]; then
++	echo "error: MoltenVK tar checksum verification failed." >&2
++	echo "  expected: $MOLTENVK_TAR_SHA256" >&2
++	echo "  actual:   $actual_hash" >&2
++	exit 1
++fi
++
++tar -xf "$WORK_DIR/MoltenVK-ios.tar" -C "$WORK_DIR"
++
++# The dynamic xcframework's only slice in the iOS tarball is the device one.
++SLICE="$WORK_DIR/MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
++if [ ! -f "$SLICE/MoltenVK" ]; then
++	echo "error: $SLICE/MoltenVK not found in the MoltenVK tarball; its layout changed." >&2
++	exit 1
++fi
++
++mkdir -p "$DEST_DIR"
++rm -rf "$FRAMEWORK"
++cp -R "$SLICE" "$FRAMEWORK"
++printf '%s\n' "$MOLTENVK_VERSION" > "$STAMP"
++echo "Staged MoltenVK $MOLTENVK_VERSION at $FRAMEWORK"

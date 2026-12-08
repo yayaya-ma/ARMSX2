@@ -37,6 +37,11 @@ enum SettingsOptions {
     static let renderer: [(id: Int, title: String)] = {
         var options: [(id: Int, title: String)] = [(17, "Metal (Hardware)")]
 #if !targetEnvironment(macCatalyst)
+        // Only in builds whose core contains GSDeviceVK; the bridge answers
+        // for the build, like the librashader capability query.
+        if ARMSX2Bridge.isVulkanRendererAvailable() {
+            options.append((14, "Vulkan (Hardware)"))
+        }
         options.append((13, "Software"))
         options.append((11, "Null (No Output)"))
 #endif

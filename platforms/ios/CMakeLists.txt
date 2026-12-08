@@ -54,7 +54,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	set(ARMSX2_OSX_SDK "${CMAKE_OSX_SYSROOT}")
 	set(CMAKE_OSX_ARCHITECTURES "arm64")
 	set(USE_OPENGL OFF CACHE BOOL "Enable OpenGL renderer" FORCE)
-	set(USE_VULKAN OFF CACHE BOOL "Enable Vulkan renderer" FORCE)
+	# Vulkan (MoltenVK) is opt-in: scripts/build-ios-core.sh passes
+	# -DARMSX2_IOS_VULKAN=ON, which is what the shipping builds use. Metal stays
+	# the default renderer at run time either way (GSUtil::GetPreferredRenderer
+	# resolves Auto to Metal on Apple, and the settings default is Metal); this
+	# only controls whether GSDeviceVK is compiled in next to GSDeviceMTL.
+	option(ARMSX2_IOS_VULKAN "Build the Vulkan renderer (MoltenVK) alongside Metal" OFF)
+	if(ARMSX2_IOS_VULKAN)
+		set(USE_VULKAN ON CACHE BOOL "Enable Vulkan renderer" FORCE)
+		# The vendored shaderc is linked straight into the core (see
+		# SearchForStuff), so pcsx2/CMakeLists.txt must not also go looking for
+		# a Shaderc::shaderc_shared to link. Same switch the Android app sets.
+		set(ARMSX2_USE_BUNDLED_SHADERC ON CACHE BOOL "" FORCE)
+	else()
+		set(USE_VULKAN OFF CACHE BOOL "Enable Vulkan renderer" FORCE)
+	endif()
 	set(SDL_OPENGL OFF CACHE BOOL "Enable SDL OpenGL support" FORCE)
 	set(SDL_OPENGLES OFF CACHE BOOL "Enable SDL OpenGL ES support" FORCE)
 	# iOS uses its own SwiftUI frontend, not the desktop Qt GUI or test harnesses.
@@ -144,6 +158,29 @@ if(ARMSX2_CORE_ONLY)
 		target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAS_LIBRASHADER=1)
 	endif()
 
+	# LSFG frame generation: publish ARMSX2_HAS_LSFG exactly as the Android app
+	# CMake does (platforms/android/app/src/main/cpp/CMakeLists.txt). The FrameGen
+	# sources themselves are gated on ARMSX2_ENABLE_LSFG inside
+	# pcsx2/CMakeLists.txt, so no source list changes are needed here — but they
+	# sit inside that file's if(USE_VULKAN) block, and this iOS build forces
+	# USE_VULKAN OFF (Metal is the supported iOS renderer; GSDeviceVK is not
+	# compiled at all). The define therefore reaches no compiled source today
+	# and the feature stays off. This is deliberate groundwork: if the Vulkan
+	# renderer is ever enabled for iOS (MoltenVK), LSFG comes with it instead of
+	# silently shipping a toggle with nothing behind it.
+	if(ARMSX2_ENABLE_LSFG)
+		target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAS_LSFG=1)
+	endif()
+
+	# Vulkan's shader compiler is linked into the core the same way librashader
+	# is: VKShaderCache calls shaderc directly (ARMSX2_LINK_SHADERC selects its
+	# direct-call path, as on Android) because there is no system libshaderc to
+	# dlopen on iOS. The `shaderc` target itself comes from SearchForStuff.
+	if(USE_VULKAN)
+		target_link_libraries(PCSX2_FLAGS INTERFACE shaderc)
+		target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_LINK_SHADERC=1)
+	endif()
+
 	# write_svnrev_h only runs at configure; this keeps the core's banner on the commit being built.
 	add_custom_target(armsx2_svnrev ALL
 		BYPRODUCTS "${CMAKE_BINARY_DIR}/common/include/svnrev.h"
@@ -208,6 +245,7 @@ if(ARMSX2_CORE_ONLY)
 	endif()
 	file(WRITE "${CMAKE_BINARY_DIR}/armsx2-core.cmake"
 		"set(ARMSX2_HAVE_LIBRASHADER \"${ARMSX2_HAVE_LIBRASHADER}\")\n"
+		"set(ARMSX2_HAVE_VULKAN \"${USE_VULKAN}\")\n"
 		"set(ARMSX2_LIBRASHADER_LIB \"${ARMSX2_LIBRASHADER_LIB}\")\n"
 		"set(ARMSX2_LIBRASHADER_INCLUDE \"${ARMSX2_LIBRASHADER_INCLUDE}\")\n"
 		"set(ARMSX2_ANDROID_VENDORED \"${ARMSX2_ANDROID_VENDORED}\")\n"
@@ -497,6 +535,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 		target_link_libraries(ARMSX2iOS PRIVATE librashader)
 		# The core's define stops at its archives; the bridge's capability query needs its own.
 		target_compile_definitions(ARMSX2iOS PRIVATE ARMSX2_HAS_LIBRASHADER=1)
+	endif()
+
+	if(ARMSX2_HAVE_VULKAN)
+		# Same split as librashader: the settings UI asks the bridge whether the
+		# Vulkan renderer exists in this build before offering it.
+		target_compile_definitions(ARMSX2iOS PRIVATE ARMSX2_HAS_VULKAN=1)
+
+		# VKLoader dlopens MoltenVK at run time; embed the dynamic framework
+		# fetched by scripts/fetch-moltenvk.sh so the loader's bundle Frameworks
+		# search finds it. Device builds only — the fetched xcframework slice is
+		# ios-arm64. A missing framework does not fail the build: Vulkan then
+		# fails to load at run time and Metal keeps working.
+		set(ARMSX2_MOLTENVK_FRAMEWORK "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/MoltenVK/MoltenVK.framework")
+		if(ARMSX2_REAL_DEVICE AND EXISTS "${ARMSX2_MOLTENVK_FRAMEWORK}")
+			target_sources(ARMSX2iOS PRIVATE "${ARMSX2_MOLTENVK_FRAMEWORK}")
+			set_source_files_properties("${ARMSX2_MOLTENVK_FRAMEWORK}" PROPERTIES
+				MACOSX_PACKAGE_LOCATION Frameworks
+				XCODE_FILE_ATTRIBUTES "CodeSignOnCopy")
+		else()
+			message(WARNING "This core was built with Vulkan but no MoltenVK.framework was found at ${ARMSX2_MOLTENVK_FRAMEWORK}; run platforms/ios/scripts/fetch-moltenvk.sh. The app will build, but the Vulkan renderer cannot load.")
+		endif()
 	endif()
 
 	add_custom_target(armsx2_core

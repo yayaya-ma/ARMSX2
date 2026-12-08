@@ -142,6 +142,11 @@ struct GraphicsSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+                if settings.renderer == 14 {
+                    Text(settings.localized("Vulkan runs through MoltenVK and is experimental on iOS. If a game does not start, switch back to Metal and restart."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 #endif
 
                 Button(role: .destructive) {

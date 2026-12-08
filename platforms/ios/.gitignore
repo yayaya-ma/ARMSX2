@@ -15,3 +15,6 @@ log.txt
 *.log
 
 macos
+
+# Fetched by scripts/fetch-moltenvk.sh (pinned release tarball, not vendored)
+3rdparty/MoltenVK/

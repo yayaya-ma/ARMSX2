@@ -33,6 +33,16 @@
     ARMSX2_PrepareGameRenderViewForCurrentRenderer("swift_preboot");
 }
 
++ (BOOL)isVulkanRendererAvailable {
+    // ARMSX2_HAS_VULKAN is defined on the app target by CMakeLists.txt when
+    // the prebuilt core was configured with the Vulkan renderer in it.
+#ifdef ARMSX2_HAS_VULKAN
+    return YES;
+#else
+    return NO;
+#endif
+}
+
 + (void)requestVMStop {
     s_requestVMStop.store(true);
     NSLog(@"[ARMSX2Bridge] VM stop requested");

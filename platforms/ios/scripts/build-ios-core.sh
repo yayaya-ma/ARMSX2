@@ -72,6 +72,18 @@ ARGS=(
 	-DARMSX2_IOS_DSYM=ON
 	-DARMSX2_CORE_ONLY=ON
 	-DLTO_PCSX2_CORE=OFF
+	# LSFG frame generation, mirroring the -D the Android github flavour's gradle
+	# passes. INERT TODAY: the iOS build forces USE_VULKAN OFF (Metal is the
+	# supported renderer) and the FrameGen sources sit inside that gate in
+	# pcsx2/CMakeLists.txt, so this compiles nothing extra yet. It is plumbed now
+	# so a future Vulkan-enabled iOS core build gets LSFG with no further wiring;
+	# see the ARMSX2_ENABLE_LSFG block in platforms/ios/CMakeLists.txt.
+	-DARMSX2_ENABLE_LSFG=ON
+	# Vulkan renderer (MoltenVK) next to Metal. Needs shaderc's third-party
+	# sources, which are not in git; SearchForStuff stops with the fetch
+	# command when they are missing (CI runs it before this script). LSFG
+	# above rides on this: its sources sit inside the USE_VULKAN gate.
+	-DARMSX2_IOS_VULKAN=ON
 	"${FLAGS[@]}"
 )
 # Ninja's own re-run of CMake keeps the cached values, so a changed flag here needs a configure.

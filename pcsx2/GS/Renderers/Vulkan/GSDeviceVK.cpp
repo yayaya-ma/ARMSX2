@@ -212,6 +212,16 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	if (!SelectInstanceExtensions(&enabled_extensions, wi, oe, enable_debug_utils))
 		return VK_NULL_HANDLE;
 
+#ifdef __APPLE__
+	// A portability implementation (MoltenVK) may only be enumerated when the
+	// instance asks for it; SelectInstanceExtensions enabled the extension
+	// when the driver advertised it.
+	const bool enumerate_portability =
+		std::any_of(enabled_extensions.begin(), enabled_extensions.end(), [](const char* name) {
+			return std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+		});
+#endif
+
 	VkApplicationInfo app_info = {};
 	app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
 	app_info.pNext = nullptr;
@@ -227,6 +237,10 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	instance_create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	instance_create_info.pNext = nullptr;
 	instance_create_info.flags = 0;
+#ifdef __APPLE__
+	if (enumerate_portability)
+		instance_create_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
 	instance_create_info.pApplicationInfo = &app_info;
 	instance_create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
 	instance_create_info.ppEnabledExtensionNames = enabled_extensions.data();
@@ -322,6 +336,12 @@ bool GSDeviceVK::SelectInstanceExtensions(ExtensionList* extension_list, const W
 
 	// Needed for exclusive fullscreen control.
 	SupportsExtension(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, false);
+
+#ifdef __APPLE__
+	// MoltenVK is a portability implementation: without this extension its
+	// physical devices stay hidden when a loader does the enumerating.
+	SupportsExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, false);
+#endif
 
 	return true;
 }
@@ -555,6 +575,12 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list)
 		if (!SupportsExtension(extension_name, true))
 			return false;
 	}
+
+#ifdef __APPLE__
+	// The portability spec requires VK_KHR_portability_subset to be enabled
+	// whenever the physical device advertises it (MoltenVK does).
+	SupportsExtension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, false);
+#endif
 
 	// Optional now (was required). Enabled when present; CreateDevice decides
 	// whether to actually use it (never on Mali — driver bug) or fall back.

@@ -212,8 +212,12 @@ bool Vulkan::LoadVulkanLibrary(Error* error)
 	char* libvulkan_env = getenv("LIBVULKAN_PATH");
 	if (libvulkan_env)
 		s_vulkan_library.Open(libvulkan_env, error);
+	// MoltenVK no longer ships an iOS libMoltenVK.dylib; the dynamic build is
+	// the framework binary, so try the bundled framework path as well (the
+	// DynamicLibrary bundle search resolves it inside the app's Frameworks).
 	if (!s_vulkan_library.IsOpen() &&
-		!s_vulkan_library.Open(DynamicLibrary::GetVersionedFilename("MoltenVK").c_str(), error))
+		!s_vulkan_library.Open(DynamicLibrary::GetVersionedFilename("MoltenVK").c_str(), error) &&
+		!s_vulkan_library.Open("MoltenVK.framework/MoltenVK", error))
 	{
 		return false;
 	}

@@ -38,6 +38,7 @@
 #include "pcsx2/Input/InputManager.h"
 
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include "IOSRuntime.h"
 
@@ -681,25 +682,41 @@ namespace CocoaTools {
     std::optional<std::string> GetBundlePath() { return std::string([[NSBundle mainBundle].bundlePath UTF8String]); }
 
     bool CreateMetalLayer(WindowInfo* wi) {
-        if (!Host::g_sdl_window) return false;
-
         // Already have one
         if (wi->surface_handle) return true;
 
-        // Create the Metal view
-        SDL_MetalView view = SDL_Metal_CreateView(Host::g_sdl_window);
-        if (!view) {
-            Console.Error("SDL_Metal_CreateView failed: %s", SDL_GetError());
+        // The contract (see common/CocoaTools.mm) is that surface_handle is
+        // the CAMetalLayer itself: VKSwapChain hands it straight to
+        // vkCreateMetalSurfaceEXT for the Vulkan renderer. The render view is
+        // CAMetalLayer-backed, so take its layer -- retained, like the macOS
+        // implementation, because the swapchain outlives this call.
+        // (The previous body stored an SDL_MetalView here instead; nothing
+        // could call it while the Vulkan renderer was compiled out.)
+        __block void* layer = nullptr;
+        void (^fetchLayer)(void) = ^{
+            UIView* view = (__bridge UIView*)wi->window_handle;
+            if (!view) view = g_gameRenderView;
+            CALayer* backing = view ? [view layer] : nil;
+            if ([backing isKindOfClass:[CAMetalLayer class]])
+                layer = (__bridge_retained void*)backing;
+        };
+        if ([NSThread isMainThread]) {
+            fetchLayer();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), fetchLayer);
+        }
+        if (!layer) {
+            Console.Error("CocoaTools::CreateMetalLayer: render view has no CAMetalLayer");
             return false;
         }
 
-        wi->surface_handle = view; // Store view handle to destroy later
+        wi->surface_handle = layer;
         return true;
     }
 
     void DestroyMetalLayer(WindowInfo* wi) {
         if (wi->surface_handle) {
-            SDL_Metal_DestroyView((SDL_MetalView)wi->surface_handle);
+            CFRelease(wi->surface_handle);
             wi->surface_handle = nullptr;
         }
     }

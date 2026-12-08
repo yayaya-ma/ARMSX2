@@ -159,6 +159,9 @@ typedef void (^ARMSX2RetroAchievementsCompletion)(BOOL success, NSString * _Nonn
 // Game render view (for UIViewRepresentable)
 + (nonnull UIView *)gameRenderView;
 + (void)prepareGameRenderViewForCurrentRenderer;
+// Whether this build contains the Vulkan renderer (the settings UI hides
+// what the core does not have, like the librashader capability query).
++ (BOOL)isVulkanRendererAvailable;
 
 // VM control
 + (void)requestVMStop;

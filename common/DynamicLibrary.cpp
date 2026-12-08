@@ -114,6 +114,19 @@ bool DynamicLibrary::Open(const char* filename, Error* error)
 						return true;
 					}
 				}
+
+				// iOS/tvOS bundles have no Contents directory; their frameworks
+				// sit directly in <bundle>/Frameworks.
+				std::string ios_frameworks_path = fmt::format("{}/Frameworks/{}", bundle_path.value(), filename);
+				if (FileSystem::FileExists(ios_frameworks_path.c_str()))
+				{
+					m_handle = dlopen(ios_frameworks_path.c_str(), RTLD_NOW);
+					if (m_handle)
+					{
+						Error::Clear(error);
+						return true;
+					}
+				}
 			}
 		}
 #endif

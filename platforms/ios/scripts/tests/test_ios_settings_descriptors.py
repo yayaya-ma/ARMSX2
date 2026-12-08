@@ -19,6 +19,14 @@ HAND_LOADED = {
 
 # Read live with load() where the screens need them, never cached in init(): the
 # runtime and the RA bridge write these keys, so a stored copy would go stale.
+# Settings whose didSet must go through a bridge call instead of a plain INI
+# commit, with the reason each one cannot use commit().
+BRIDGE_COMMITS = {
+    "usbPort1Device": "the bridge writes USB1/Type through the core's "
+                      "USB::SetConfigDevice and follows up per device (Seamic "
+                      "microphone seeding, record permission)",
+}
+
 LIVE_READS = {
     "achievementsEnabled": "the runtime and the RA bridge write Achievements/Enabled, "
                            "so a value cached in init would go stale",
@@ -152,7 +160,7 @@ class SettingsDescriptorTests(unittest.TestCase):
     def test_every_descriptor_backed_setter_goes_through_commit(self):
         """Anything writing the INI its own way skips suppression and the graphics apply."""
         for name, prop in self.property_of.items():
-            if name in LIVE_READS:
+            if name in LIVE_READS or name in BRIDGE_COMMITS:
                 continue
             with self.subTest(setting=prop):
                 declared = next((l for l in self.source.split("\n")

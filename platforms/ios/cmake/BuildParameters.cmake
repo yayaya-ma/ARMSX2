@@ -18,9 +18,10 @@ option(POSITION_INDEPENDENT_CODE "Generate position-independent code. It is reco
 #-------------------------------------------------------------------------------
 # Graphical option
 #-------------------------------------------------------------------------------
-# iOS uses Metal; OpenGL is force-disabled by the top-level iOS CMakeLists.txt
-# (USE_OPENGL OFF). Vulkan is also off (Metal-only). Keep the options declared
-# here for parity with the core's expectations, but they are OFF on iOS.
+# iOS renders with Metal by default; OpenGL is force-disabled by the top-level
+# iOS CMakeLists.txt (USE_OPENGL OFF). Vulkan (MoltenVK) is gated there too, on
+# ARMSX2_IOS_VULKAN, and is ON in the scripted builds. Keep the options
+# declared here for parity with the core's expectations.
 if(NOT APPLE)
 	option(USE_OPENGL "Enable OpenGL GS renderer" ON)
 endif()
