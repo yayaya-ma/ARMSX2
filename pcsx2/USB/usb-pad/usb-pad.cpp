@@ -350,7 +350,11 @@ namespace usb_pad
 				UpdateHatSwitch();
 
 				buf[0] = data.steering & 0xFF;
-				buf[1] = data.throttle & 0xFF;
+				// The Seamic's HID report has a plain Y axis here, not a wheel
+				// throttle: centered at rest, 0 = full up, 255 = full down.
+				// The bind layer stores up/down as the throttle/brake pair
+				// (255 = unpressed), so recombine them into the axis byte.
+				buf[1] = static_cast<u8>(127 + ((static_cast<s32>(data.throttle) - static_cast<s32>(data.brake)) * 127) / 255);
 				buf[2] = data.brake & 0xFF;
 				buf[3] = data.hatswitch & 0x0F; // 4bits?
 				buf[3] |= (data.buttons & 0x0F) << 4; // 4 bits // TODO Or does it start at buf[4]?

@@ -83,7 +83,11 @@ void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad)
         if (input == static_cast<u32>(-1))
             continue;
 
-        const float value = is_stick ? pad->GetEffectiveInput(input) : (pad->GetRawInput(input) / 255.0f);
+        // Half-axis binds (the Seamic's stick) expect a 0..1 magnitude per
+        // direction, like InputManager feeds them on desktop. GetEffectiveInput
+        // is signed (-1..0 for the up/left halves), so take the magnitude;
+        // feeding the signed value would clamp up/left to a permanent zero.
+        const float value = is_stick ? std::abs(pad->GetEffectiveInput(input)) : (pad->GetRawInput(input) / 255.0f);
         USB::SetDeviceBindValue(port, bi.bind_index, value);
     }
 }

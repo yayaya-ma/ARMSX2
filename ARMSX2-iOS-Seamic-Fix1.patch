@@ -1,0 +1,34 @@
+diff --git a/pcsx2/USB/usb-pad/usb-pad.cpp b/pcsx2/USB/usb-pad/usb-pad.cpp
+index 3356134..8bbc8ac 100644
+--- a/pcsx2/USB/usb-pad/usb-pad.cpp
++++ b/pcsx2/USB/usb-pad/usb-pad.cpp
+@@ -350,7 +350,11 @@ namespace usb_pad
+ 				UpdateHatSwitch();
+ 
+ 				buf[0] = data.steering & 0xFF;
+-				buf[1] = data.throttle & 0xFF;
++				// The Seamic's HID report has a plain Y axis here, not a wheel
++				// throttle: centered at rest, 0 = full up, 255 = full down.
++				// The bind layer stores up/down as the throttle/brake pair
++				// (255 = unpressed), so recombine them into the axis byte.
++				buf[1] = static_cast<u8>(127 + ((static_cast<s32>(data.throttle) - static_cast<s32>(data.brake)) * 127) / 255);
+ 				buf[2] = data.brake & 0xFF;
+ 				buf[3] = data.hatswitch & 0x0F; // 4bits?
+ 				buf[3] |= (data.buttons & 0x0F) << 4; // 4 bits // TODO Or does it start at buf[4]?
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+index b5c0308..e7df283 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+Input.mm
+@@ -83,7 +83,11 @@ void ARMSX2MirrorPadToUSB(unsigned int port, PadBase* pad)
+         if (input == static_cast<u32>(-1))
+             continue;
+ 
+-        const float value = is_stick ? pad->GetEffectiveInput(input) : (pad->GetRawInput(input) / 255.0f);
++        // Half-axis binds (the Seamic's stick) expect a 0..1 magnitude per
++        // direction, like InputManager feeds them on desktop. GetEffectiveInput
++        // is signed (-1..0 for the up/left halves), so take the magnitude;
++        // feeding the signed value would clamp up/left to a permanent zero.
++        const float value = is_stick ? std::abs(pad->GetEffectiveInput(input)) : (pad->GetRawInput(input) / 255.0f);
+         USB::SetDeviceBindValue(port, bi.bind_index, value);
+     }
+ }
