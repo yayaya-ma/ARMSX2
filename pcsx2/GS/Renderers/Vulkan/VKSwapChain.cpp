@@ -817,15 +817,6 @@ bool VKSwapChain::CreateSwapChain()
 	{
 		const u32 extra = std::max<u32>(GSConfig.LsfgMultiplier, 2u) - 1u;
 		desired_image_count = std::max(desired_image_count, surface_capabilities.minImageCount + extra);
-		// CAMetalLayer drawables recycle a refresh later than desktop WSI
-		// images (one displaying, the rest queued in the compositor), so on
-		// the MacOS surface type — which is what iOS presents through — one
-		// spare is not enough to keep two presents per game frame fed at
-		// 120 Hz: the pipeline settles at two presents per three refreshes
-		// and the acquire wait throttles the VM. Ask for one more; the
-		// clamp below still lets the surface have the final say.
-		if (m_window_info.type == WindowInfo::Type::MacOS)
-			desired_image_count += 1;
 	}
 
 	u32 image_count = std::clamp<u32>(
