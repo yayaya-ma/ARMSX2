@@ -1,0 +1,106 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 994b114..8fb2ea6 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -567,6 +567,17 @@ namespace GSLsfg
+ 		u32 s_fps_real = 0;
+ 		u32 s_fps_generated = 0;
+ 
++		// Present-path diagnostics, published with the GPU line below: which
++		// gate, if any, is eating the generated frames on this device.
++		u32 s_diag_frames = 0;       // PresentWithGeneration calls with content
++		u32 s_diag_no_content = 0;   // declined: frame had no new content
++		u32 s_diag_other = 0;        // declined: extent, empty images, slot timeout
++		u32 s_diag_pacer_zero = 0;   // pacer issued no generations
++		u32 s_diag_no_available = 0; // pacer wanted some, chain had none ready
++		u32 s_diag_acquire_fail = 0; // wanted some, first swap-chain acquire failed
++		int s_diag_last_acquire = 0; // VkResult of that acquire
++		u32 s_diag_presented = 0;    // generated frames actually presented
++
+ 		/// Book frames as they reach the presentation engine and republish the rate once a
+ 		/// second. Called on the declined paths too, with nothing generated: a real frame still
+ 		/// went out, and a counter that stops updating whenever generation is skipped would sit
+@@ -598,6 +609,12 @@ namespace GSLsfg
+ 				Console.WriteLn("LSFG GPU: %.2f ms per frame (%ux%u %s%s).", gpu_ms, s_last_run_extent.width,
+ 					s_last_run_extent.height, s_last_run_game ? "game image" : "screen",
+ 					s_fp16_active.load(std::memory_order_relaxed) ? ", fp16" : "");
++				Console.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
++								"(last=%d) presented=%u.",
++					s_diag_frames, s_diag_no_content, s_diag_other, s_diag_pacer_zero, s_diag_no_available,
++					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented);
++				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
++				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
+ 			}
+ 			s_fps_window_start = now;
+ 			s_fps_real = 0;
+@@ -1213,14 +1230,17 @@ namespace GSLsfg
+ 		if (!frame_has_new_content)
+ 		{
+ 			s_frame_index = 0;
++			s_diag_no_content++;
+ 			NoteFramesDisplayed(1, 0);
+ 			return false;
+ 		}
++		s_diag_frames++;
+ 
+ 		// A resize between Initialize and here would have us reading mismatched extents. Decline
+ 		// the frame; the caller presents normally and the next Initialize picks up the new size.
+ 		if (swap_chain->GetImageWidth() != s_extent.width || swap_chain->GetImageHeight() != s_extent.height)
+ 		{
++			s_diag_other++;
+ 			NoteFramesDisplayed(1, 0);
+ 			return false;
+ 		}
+@@ -1228,6 +1248,7 @@ namespace GSLsfg
+ 		const u32 real_index = swap_chain->GetCurrentImageIndex();
+ 		if (s_gen_images.empty())
+ 		{
++			s_diag_other++;
+ 			NoteFramesDisplayed(1, 0);
+ 			return false;
+ 		}
+@@ -1250,6 +1271,7 @@ namespace GSLsfg
+ 			static constexpr u64 kSlotTimeoutNs = 200ull * 1000 * 1000;
+ 			if (vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs) != VK_SUCCESS)
+ 			{
++				s_diag_other++;
+ 				NoteFramesDisplayed(1, 0);
+ 				return false;
+ 			}
+@@ -1338,6 +1360,13 @@ namespace GSLsfg
+ 			std::min<size_t>(s_multiplier - 1u, acquire_budget));
+ 		const size_t available = s_frame_gen->GeneratedFrameCount();
+ 		const size_t generations = std::min(wanted, available);
++		if (generations == 0)
++		{
++			if (wanted == 0)
++				s_diag_pacer_zero++;
++			else
++				s_diag_no_available++;
++		}
+ 
+ 		// 2. Acquire a swap chain image per generated frame and record its generation pass. The
+ 		//    acquires happen BEFORE the single submit below because that submit has to wait on
+@@ -1357,7 +1386,11 @@ namespace GSLsfg
+ 			const VkResult acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
+ 				kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
+ 			if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR)
++			{
++				if (acquired == 0)
++					s_diag_last_acquire = static_cast<int>(acq);
+ 				break; // nothing free, out of date, or lost — still present the real frame
++			}
+ 			if (image_index >= swap_chain->GetImageCount())
+ 				break;
+ 
+@@ -1524,6 +1557,10 @@ namespace GSLsfg
+ 			presented_generated++;
+ 		}
+ 
++		if (generations > 0 && acquired == 0)
++			s_diag_acquire_fail++;
++		s_diag_presented += presented_generated;
++
+ 		// 5. The real frame goes out last, after whatever generated frames made it. If one failed,
+ 		//    the real frame keeps its time: the grid stays even and the slot simply shows longer.
+ 		present_time.presentID = ++s_pace_id;
