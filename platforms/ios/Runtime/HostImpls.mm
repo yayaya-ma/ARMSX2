@@ -695,7 +695,7 @@ namespace CocoaTools {
         __block void* layer = nullptr;
         void (^fetchLayer)(void) = ^{
             UIView* view = (__bridge UIView*)wi->window_handle;
-            if (!view) view = g_gameRenderView;
+            if (!view) view = (__bridge UIView*)g_gameRenderView;
             CALayer* backing = view ? [view layer] : nil;
             if ([backing isKindOfClass:[CAMetalLayer class]])
                 layer = (__bridge_retained void*)backing;
