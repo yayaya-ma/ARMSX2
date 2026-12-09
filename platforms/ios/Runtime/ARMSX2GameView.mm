@@ -12,6 +12,10 @@
 
 #import "ARMSX2GameView.h"
 
+@interface ARMSX2GameView ()
+@property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
+@end
+
 #pragma mark - ARMSX2GameView
 @implementation ARMSX2GameView
 + (Class)layerClass { return [CAMetalLayer class]; }
@@ -25,6 +29,35 @@
     [super didMoveToWindow];
     [self armsx2ApplyNativeContentScale];
     [self setNeedsLayout];
+    [self armsx2UpdateFrameRateLink];
+}
+- (void)dealloc {
+    [_armsx2FrameRateLink invalidate];
+}
+// While this view is in a window, hold a display link that asks Core
+// Animation for the panel's ProMotion rate. The GS thread presents to this
+// view's CAMetalLayer directly and never drives a display link of its own,
+// so without an explicit request the system keeps the app at 60 Hz — which
+// silently caps LSFG frame generation at 60 displayed frames no matter the
+// multiplier. CADisableMinimumFrameDurationOnPhone in the app's Info.plist
+// covers a standalone install, but a LiveContainer guest runs under the
+// host's plist, so the request has to happen in-process as well. The tick
+// does no work; the link's frame rate range is the whole point.
+- (void)armsx2UpdateFrameRateLink {
+    if (self.window) {
+        if (!self.armsx2FrameRateLink) {
+            CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
+                                                              selector:@selector(armsx2FrameRateLinkTick:)];
+            link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 120.0, 120.0);
+            [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+            self.armsx2FrameRateLink = link;
+        }
+        self.armsx2FrameRateLink.paused = NO;
+    } else {
+        self.armsx2FrameRateLink.paused = YES;
+    }
+}
+- (void)armsx2FrameRateLinkTick:(CADisplayLink *)link {
 }
 - (CGFloat)armsx2NativeContentScale {
     UIScreen* screen = self.window.screen ?: UIScreen.mainScreen;

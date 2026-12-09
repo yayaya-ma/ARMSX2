@@ -528,6 +528,8 @@ namespace GSLsfg
 					return false;
 				s_pace_refresh_ns = refresh.refreshDuration;
 				s_pace_lead_ns = 3 * s_pace_refresh_ns;
+				Console.WriteLn("LSFG pacing: panel refresh %.2f ms (%.1f Hz).",
+					s_pace_refresh_ns / 1e6, 1e9 / static_cast<double>(s_pace_refresh_ns));
 			}
 			LearnLead(swap_chain, now);
 
