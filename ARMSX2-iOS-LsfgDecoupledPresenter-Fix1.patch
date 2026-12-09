@@ -1,0 +1,33 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 0ffa364..9e05f6e 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -891,6 +891,10 @@ namespace GSLsfg
+ 		}
+ 	} // namespace
+ 
++	// Defined with the decoupled presenter further down; Shutdown stops it
++	// before the frame-generation state is torn down.
++	void StopPresenter();
++
+ 	bool IsActive() { return s_active; }
+ 
+ 	u32 GetMultiplier() { return s_active ? s_multiplier : 1u; }
+@@ -1169,11 +1173,12 @@ namespace GSLsfg
+ 		if (s_presenter_thread.joinable())
+ 			return true;
+ 		s_presenter_stop = false;
+-		try
+-		{
+-			s_presenter_thread = std::thread(PresenterLoop);
+-		}
+-		catch (...)
++		// No try/catch: the core builds with -fno-exceptions, so a failed
++		// thread creation cannot be reported this way. A constructed thread
++		// is joinable; anything else leaves the presenter down and the caller
++		// falls back to presenting in line.
++		s_presenter_thread = std::thread(PresenterLoop);
++		if (!s_presenter_thread.joinable())
+ 		{
+ 			Console.Error("LSFG presenter: failed to start the presenter thread.");
+ 			return false;
