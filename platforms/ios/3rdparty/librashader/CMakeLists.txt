@@ -9,7 +9,10 @@
 # shader chain compiles out via #ifdef instead of breaking a build for anyone without a
 # Rust toolchain.
 #
-# Only runtime-metal is built: iOS has no OpenGL and no Vulkan renderer.
+# Only the Metal and Vulkan runtimes are built: iOS has no OpenGL. The
+# Vulkan runtime is needed since the MoltenVK renderer landed: GSDeviceVK
+# references libra_vk_filter_chain_* whenever ARMSX2_HAS_LIBRASHADER is on,
+# and a metal-only archive fails the app link with undefined symbols.
 
 set(LIBRASHADER_PIN "87e8a97b50516d997defeaa168173dcd185d4022"
     CACHE STRING "Pinned librashader commit. Bump deliberately — never track a branch.")
@@ -113,9 +116,9 @@ add_custom_command(
 			--target ${_lrs_rust_target}
 			--target-dir "${_lrs_out_dir}"
 			--no-default-features
-			--features runtime-metal
+			--features runtime-metal,runtime-vulkan
 	WORKING_DIRECTORY "${librashader_src_SOURCE_DIR}"
-	COMMENT "librashader: cargo build (${_lrs_rust_target}, metal)"
+	COMMENT "librashader: cargo build (${_lrs_rust_target}, metal+vulkan)"
 	VERBATIM
 )
 add_custom_target(librashader_cargo DEPENDS "${_lrs_lib}")
@@ -126,4 +129,4 @@ target_include_directories(librashader INTERFACE "${librashader_src_SOURCE_DIR}/
 add_dependencies(librashader librashader_cargo)
 
 set(ARMSX2_HAVE_LIBRASHADER ON PARENT_SCOPE)
-message(STATUS "librashader: ENABLED (${_lrs_rust_target}, metal, static)")
+message(STATUS "librashader: ENABLED (${_lrs_rust_target}, metal+vulkan, static)")
