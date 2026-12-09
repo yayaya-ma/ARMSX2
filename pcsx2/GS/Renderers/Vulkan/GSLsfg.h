@@ -121,7 +121,10 @@ namespace GSLsfg
 	u32 GetMultiplier();
 
 	/// Present `multiplier - 1` interpolated frames followed by the real one, in place of the
-	/// caller's own vkQueuePresentKHR.
+	/// caller's own vkQueuePresentKHR. The presents are handed to a dedicated presenter
+	/// thread (issued in order, asynchronously): presenting in line on the GS thread made
+	/// the frame's two display waits stack serially and capped the total present rate at
+	/// two thirds of the refresh rate.
 	///
 	/// `render_finished` is the semaphore the frame's rendering signals; it is consumed here, so
 	/// the caller must NOT also wait on it. The swapchain's current image index is read at entry
