@@ -71,11 +71,12 @@ jobs:
         run: find . -path ./.git -prune -o -path ./platforms/ios/build -prune -o -exec touch -h -t 200001010000 {} +
 
       # shaderc's third-party sources (glslang / SPIRV-Tools / SPIRV-Headers)
-      # are not in git, and the Vulkan core build stops without them. Only
-      # needed when the core actually rebuilds, i.e. on a cache miss. Same
-      # sync the upstream Android jobs run before building.
+      # are not in git, and the Vulkan core build stops without them. This
+      # must run even on a core-cache hit: build-ios-core.sh re-runs the
+      # CMake configure, which hard-stops when the sources are absent (run
+      # #10). git-sync-deps is a no-op when everything is already synced.
+      # Same sync the upstream Android jobs run before building.
       - name: Fetch shaderc third-party sources
-        if: steps.core-cache.outputs.cache-hit != 'true'
         working-directory: platforms/android/app/src/main/cpp/3rdparty/shaderc
         run: python3 utils/git-sync-deps
 
