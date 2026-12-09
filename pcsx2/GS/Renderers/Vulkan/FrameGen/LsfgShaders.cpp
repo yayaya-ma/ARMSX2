@@ -56,8 +56,11 @@ namespace {
 } // Anonymous namespace
 
 LsfgShaders::LsfgShaders(const Device& device) {
-    if (!device.IsVulkanMemoryModelSupported() || !device.HasNullDescriptor()) {
-        failure = "device lacks the Vulkan memory model or nullDescriptor";
+    // Only the memory model gates here: the chain no longer binds null
+    // descriptors (it substitutes a cleared image, see LsfgChain.h), so
+    // VK_EXT_robustness2 is not a requirement.
+    if (!device.IsVulkanMemoryModelSupported()) {
+        failure = "device lacks the Vulkan memory model";
         return;
     }
 

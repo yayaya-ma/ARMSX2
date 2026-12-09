@@ -79,6 +79,14 @@ private:
     vk::DescriptorPool descriptor_pool;
 
     LsfgImagePair frames;
+    // Stands in for the "previous level" inputs the first gamma/delta
+    // instances do not have. Those used to be bound as null descriptors,
+    // which VK_EXT_robustness2 gates and MoltenVK does not provide; a real
+    // image cleared to zero reads back exactly what a null descriptor
+    // would, and the passes' first-iteration constants already tell their
+    // shaders to disregard these inputs. Cleared once, on first dispatch.
+    LsfgImage null_image;
+    bool null_image_cleared = false;
     LsfgMipmaps mipmaps;
     LsfgAlphaPasses alpha_passes;
     std::array<LsfgAlpha, LSFG_MIP_LEVELS> alpha;

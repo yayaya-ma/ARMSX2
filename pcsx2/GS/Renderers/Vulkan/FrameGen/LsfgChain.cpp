@@ -36,6 +36,7 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
     for (auto& image : frames) {
         image = LsfgImage(device, memory_allocator, extent, format);
     }
+    null_image = LsfgImage(device, memory_allocator, extent, format);
 
     mipmaps = LsfgMipmaps(device, memory_allocator, shaders, resources, descriptor_pool, frames,
                           flow_scale);
@@ -54,7 +55,7 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
         gamma[i] = LsfgGamma(device, memory_allocator, shaders, resources, descriptor_pool,
                              alpha[level].Outputs(),
                              beta.Output(std::min(level, LSFG_BETA_OUTPUTS - 1)),
-                             i == 0 ? nullptr : &gamma[i - 1].Output());
+                             i == 0 ? &null_image : &gamma[i - 1].Output());
 
         if (i < FIRST_DELTA_LEVEL) {
             continue;
@@ -63,9 +64,9 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
         const size_t index = i - FIRST_DELTA_LEVEL;
         delta[index] = LsfgDelta(
             device, memory_allocator, shaders, resources, descriptor_pool, alpha[level].Outputs(),
-            beta.Output(level), i == FIRST_DELTA_LEVEL ? nullptr : &gamma[i - 1].Output(),
-            i == FIRST_DELTA_LEVEL ? nullptr : &delta[index - 1].Output1(),
-            i == FIRST_DELTA_LEVEL ? nullptr : &delta[index - 1].Output2());
+            beta.Output(level), i == FIRST_DELTA_LEVEL ? &null_image : &gamma[i - 1].Output(),
+            i == FIRST_DELTA_LEVEL ? &null_image : &delta[index - 1].Output1(),
+            i == FIRST_DELTA_LEVEL ? &null_image : &delta[index - 1].Output2());
     }
 
     generate = LsfgGenerate(device, shaders, resources, descriptor_pool, frames,
@@ -75,6 +76,54 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
 }
 
 void LsfgChain::DispatchShared(vk::CommandBuffer cmdbuf, u64 frame_count) {
+    if (!null_image_cleared) {
+        // One-time zero fill of the null stand-in (see LsfgChain.h). The
+        // passes keep every chain image in GENERAL and a clear is legal in
+        // that layout, so this is one barrier in, the clear, one out.
+        const VkImageSubresourceRange range{
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const VkImageMemoryBarrier to_clear{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = null_image.Layout(),
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = null_image.Handle(),
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(*cmdbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &to_clear);
+        const VkClearColorValue zero{};
+        vkCmdClearColorImage(*cmdbuf, null_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, &zero, 1,
+                             &range);
+        const VkImageMemoryBarrier to_read{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = null_image.Handle(),
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(*cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             1, &to_read);
+        null_image.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
+        null_image_cleared = true;
+    }
+
     mipmaps.Dispatch(cmdbuf, frame_count);
 
     for (size_t stage = 0; stage < LSFG_ALPHA_STAGES; ++stage) {

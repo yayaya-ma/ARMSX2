@@ -1,0 +1,156 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index c155a32..ab48f5f 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -1103,16 +1103,20 @@ namespace GSLsfg
+ 		// entirely different bug from the one it followed.
+ 		s_device.emplace(dev);
+ 
+-		// Both features are required by the interpolation shaders and neither is core in Vulkan
+-		// 1.1, so GSDeviceVK requests them as extensions. It also clears the flag when a driver
+-		// advertises one without really supporting it, which is why these are asked of the DEVICE
++		// The memory model is required by the interpolation shaders and is not core in Vulkan
++		// 1.1, so GSDeviceVK requests it as an extension. It also clears the flag when a driver
++		// advertises it without really supporting it, which is why this is asked of the DEVICE
+ 		// rather than of vkGetPhysicalDeviceFeatures2 — see the note in LsfgVkCompat.cpp.
+ 		//
++		// nullDescriptor is NOT required: the chain binds a cleared dummy image for the
++		// previous-level inputs the first gamma/delta instances lack (see LsfgChain.h), which
++		// is what makes frame generation reachable on MoltenVK at all.
++		//
+ 		// Checked before anything is allocated: there is no point building a chain for a device
+ 		// that cannot run the shaders.
+-		if (!s_device->IsVulkanMemoryModelSupported() || !s_device->HasNullDescriptor())
++		if (!s_device->IsVulkanMemoryModelSupported())
+ 		{
+-			Console.Warning("LSFG: device lacks the Vulkan memory model or nullDescriptor — "
++			Console.Warning("LSFG: device lacks the Vulkan memory model — "
+ 							"frame generation unavailable.");
+ 			s_device.reset();
+ 			s_init_failed.store(true, std::memory_order_relaxed);
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgShaders.cpp b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgShaders.cpp
+index 09264e4..4e50acf 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgShaders.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgShaders.cpp
+@@ -56,8 +56,11 @@ namespace {
+ } // Anonymous namespace
+ 
+ LsfgShaders::LsfgShaders(const Device& device) {
+-    if (!device.IsVulkanMemoryModelSupported() || !device.HasNullDescriptor()) {
+-        failure = "device lacks the Vulkan memory model or nullDescriptor";
++    // Only the memory model gates here: the chain no longer binds null
++    // descriptors (it substitutes a cleared image, see LsfgChain.h), so
++    // VK_EXT_robustness2 is not a requirement.
++    if (!device.IsVulkanMemoryModelSupported()) {
++        failure = "device lacks the Vulkan memory model";
+         return;
+     }
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.h b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.h
+index fd6ee68..aab830c 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.h
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.h
+@@ -79,6 +79,14 @@ private:
+     vk::DescriptorPool descriptor_pool;
+ 
+     LsfgImagePair frames;
++    // Stands in for the "previous level" inputs the first gamma/delta
++    // instances do not have. Those used to be bound as null descriptors,
++    // which VK_EXT_robustness2 gates and MoltenVK does not provide; a real
++    // image cleared to zero reads back exactly what a null descriptor
++    // would, and the passes' first-iteration constants already tell their
++    // shaders to disregard these inputs. Cleared once, on first dispatch.
++    LsfgImage null_image;
++    bool null_image_cleared = false;
+     LsfgMipmaps mipmaps;
+     LsfgAlphaPasses alpha_passes;
+     std::array<LsfgAlpha, LSFG_MIP_LEVELS> alpha;
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.cpp b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.cpp
+index 6e7f407..416c3fb 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/LsfgChain.cpp
+@@ -36,6 +36,7 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
+     for (auto& image : frames) {
+         image = LsfgImage(device, memory_allocator, extent, format);
+     }
++    null_image = LsfgImage(device, memory_allocator, extent, format);
+ 
+     mipmaps = LsfgMipmaps(device, memory_allocator, shaders, resources, descriptor_pool, frames,
+                           flow_scale);
+@@ -54,7 +55,7 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
+         gamma[i] = LsfgGamma(device, memory_allocator, shaders, resources, descriptor_pool,
+                              alpha[level].Outputs(),
+                              beta.Output(std::min(level, LSFG_BETA_OUTPUTS - 1)),
+-                             i == 0 ? nullptr : &gamma[i - 1].Output());
++                             i == 0 ? &null_image : &gamma[i - 1].Output());
+ 
+         if (i < FIRST_DELTA_LEVEL) {
+             continue;
+@@ -63,9 +64,9 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
+         const size_t index = i - FIRST_DELTA_LEVEL;
+         delta[index] = LsfgDelta(
+             device, memory_allocator, shaders, resources, descriptor_pool, alpha[level].Outputs(),
+-            beta.Output(level), i == FIRST_DELTA_LEVEL ? nullptr : &gamma[i - 1].Output(),
+-            i == FIRST_DELTA_LEVEL ? nullptr : &delta[index - 1].Output1(),
+-            i == FIRST_DELTA_LEVEL ? nullptr : &delta[index - 1].Output2());
++            beta.Output(level), i == FIRST_DELTA_LEVEL ? &null_image : &gamma[i - 1].Output(),
++            i == FIRST_DELTA_LEVEL ? &null_image : &delta[index - 1].Output1(),
++            i == FIRST_DELTA_LEVEL ? &null_image : &delta[index - 1].Output2());
+     }
+ 
+     generate = LsfgGenerate(device, shaders, resources, descriptor_pool, frames,
+@@ -75,6 +76,54 @@ LsfgChain::LsfgChain(const Device& device, MemoryAllocator& memory_allocator,
+ }
+ 
+ void LsfgChain::DispatchShared(vk::CommandBuffer cmdbuf, u64 frame_count) {
++    if (!null_image_cleared) {
++        // One-time zero fill of the null stand-in (see LsfgChain.h). The
++        // passes keep every chain image in GENERAL and a clear is legal in
++        // that layout, so this is one barrier in, the clear, one out.
++        const VkImageSubresourceRange range{
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .baseMipLevel = 0,
++            .levelCount = 1,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        };
++        const VkImageMemoryBarrier to_clear{
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .pNext = nullptr,
++            .srcAccessMask = 0,
++            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .oldLayout = null_image.Layout(),
++            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = null_image.Handle(),
++            .subresourceRange = range,
++        };
++        vkCmdPipelineBarrier(*cmdbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                             &to_clear);
++        const VkClearColorValue zero{};
++        vkCmdClearColorImage(*cmdbuf, null_image.Handle(), VK_IMAGE_LAYOUT_GENERAL, &zero, 1,
++                             &range);
++        const VkImageMemoryBarrier to_read{
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .pNext = nullptr,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = null_image.Handle(),
++            .subresourceRange = range,
++        };
++        vkCmdPipelineBarrier(*cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
++                             1, &to_read);
++        null_image.SetLayout(VK_IMAGE_LAYOUT_GENERAL);
++        null_image_cleared = true;
++    }
++
+     mipmaps.Dispatch(cmdbuf, frame_count);
+ 
+     for (size_t stage = 0; stage < LSFG_ALPHA_STAGES; ++stage) {

@@ -1103,16 +1103,20 @@ namespace GSLsfg
 		// entirely different bug from the one it followed.
 		s_device.emplace(dev);
 
-		// Both features are required by the interpolation shaders and neither is core in Vulkan
-		// 1.1, so GSDeviceVK requests them as extensions. It also clears the flag when a driver
-		// advertises one without really supporting it, which is why these are asked of the DEVICE
+		// The memory model is required by the interpolation shaders and is not core in Vulkan
+		// 1.1, so GSDeviceVK requests it as an extension. It also clears the flag when a driver
+		// advertises it without really supporting it, which is why this is asked of the DEVICE
 		// rather than of vkGetPhysicalDeviceFeatures2 — see the note in LsfgVkCompat.cpp.
+		//
+		// nullDescriptor is NOT required: the chain binds a cleared dummy image for the
+		// previous-level inputs the first gamma/delta instances lack (see LsfgChain.h), which
+		// is what makes frame generation reachable on MoltenVK at all.
 		//
 		// Checked before anything is allocated: there is no point building a chain for a device
 		// that cannot run the shaders.
-		if (!s_device->IsVulkanMemoryModelSupported() || !s_device->HasNullDescriptor())
+		if (!s_device->IsVulkanMemoryModelSupported())
 		{
-			Console.Warning("LSFG: device lacks the Vulkan memory model or nullDescriptor — "
+			Console.Warning("LSFG: device lacks the Vulkan memory model — "
 							"frame generation unavailable.");
 			s_device.reset();
 			s_init_failed.store(true, std::memory_order_relaxed);
