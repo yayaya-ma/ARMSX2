@@ -48,7 +48,12 @@
         if (!self.armsx2FrameRateLink) {
             CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
                                                               selector:@selector(armsx2FrameRateLinkTick:)];
-            link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 120.0, 120.0);
+            // Pinned, not a range: with headroom in the range Core Animation
+            // adapts the granted rate down toward the presented cadence,
+            // which for a 60 fps game with generation lands near 80 Hz and
+            // back-pressures the VM below full speed. A pinned request is
+            // also what the frontend's own UI frame-rate settings apply.
+            link.preferredFrameRateRange = CAFrameRateRangeMake(120.0, 120.0, 120.0);
             [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             self.armsx2FrameRateLink = link;
         }

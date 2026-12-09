@@ -1,0 +1,79 @@
+diff --git a/platforms/ios/Runtime/ARMSX2GameView.mm b/platforms/ios/Runtime/ARMSX2GameView.mm
+index b39d1b2..58a4a1c 100644
+--- a/platforms/ios/Runtime/ARMSX2GameView.mm
++++ b/platforms/ios/Runtime/ARMSX2GameView.mm
+@@ -48,7 +48,12 @@
+         if (!self.armsx2FrameRateLink) {
+             CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self
+                                                               selector:@selector(armsx2FrameRateLinkTick:)];
+-            link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 120.0, 120.0);
++            // Pinned, not a range: with headroom in the range Core Animation
++            // adapts the granted rate down toward the presented cadence,
++            // which for a 60 fps game with generation lands near 80 Hz and
++            // back-pressures the VM below full speed. A pinned request is
++            // also what the frontend's own UI frame-rate settings apply.
++            link.preferredFrameRateRange = CAFrameRateRangeMake(120.0, 120.0, 120.0);
+             [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+             self.armsx2FrameRateLink = link;
+         }
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 3e08232..994b114 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -445,6 +445,7 @@ namespace GSLsfg
+ 		u32 s_pace_window_n = 0, s_pace_window_late = 0;
+ 		u32 s_pace_late = 0, s_pace_seen = 0; // for the log line
+ 		u64 s_pace_log_ns = 0, s_pace_log_margin = 0;
++		bool s_pace_gate_logged = false; // one-time diagnostic of the pacing gate below
+ 
+ 		u64 MonotonicNs()
+ 		{
+@@ -1482,6 +1483,22 @@ namespace GSLsfg
+ 		//    they display first. Presents issued on one queue are processed in call order, which
+ 		//    is what puts them on screen in that order without a semaphore between them.
+ 		u64 times[VideoCore::FrameGen::MAX_GENERATIONS + 1] = {};
++		if (!s_pace_gate_logged)
++		{
++			s_pace_gate_logged = true;
++			const bool timing_ext = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing;
++			Console.WriteLn("LSFG pacing gate: VK_GOOGLE_display_timing %s, refresh fn %s, past-timing fn %s.",
++				timing_ext ? "enabled" : "NOT enabled", vkGetRefreshCycleDurationGOOGLE ? "present" : "MISSING",
++				vkGetPastPresentationTimingGOOGLE ? "present" : "MISSING");
++			if (timing_ext && vkGetRefreshCycleDurationGOOGLE)
++			{
++				VkRefreshCycleDurationGOOGLE probe = {};
++				const VkResult probe_res =
++					vkGetRefreshCycleDurationGOOGLE(s_vk_device, swap_chain->GetSwapChain(), &probe);
++				Console.WriteLn("LSFG pacing gate: refresh query result %d, duration %.2f ms.",
++					static_cast<int>(probe_res), probe.refreshDuration / 1e6);
++			}
++		}
+ 		const bool paced = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing &&
+ 			vkGetRefreshCycleDurationGOOGLE && vkGetPastPresentationTimingGOOGLE &&
+ 			PaceFrame(swap_chain->GetSwapChain(), static_cast<u32>(acquired) + 1u, times);
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+index 5f0ae19..c6982e9 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+@@ -93,7 +93,7 @@ extension SettingsStore {
+         bootOnly: true,
+         codec: .bool)
+     static let _lsfgFp16Config = Setting<Bool>(
+-        section: "EmuCore/GS", key: "LsfgFp16", default: false,
++        section: "EmuCore/GS", key: "LsfgFp16", default: true,
+         suppressible: false,
+         bootOnly: true,
+         codec: .bool)
+diff --git a/platforms/ios/Swift/Settings/SettingsStore.swift b/platforms/ios/Swift/Settings/SettingsStore.swift
+index 20118ac..d3db2e8 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore.swift
+@@ -227,7 +227,7 @@ final class SettingsStore {
+     var lsfgMultiplier: Int = 2 { didSet { commit(Self._lsfgMultiplierConfig, lsfgMultiplier) } }
+     var lsfgDllPath: String = "" { didSet { commit(Self._lsfgDllPathConfig, lsfgDllPath) } }
+     var lsfgPerformance: Bool = true { didSet { commit(Self._lsfgPerformanceConfig, lsfgPerformance) } }
+-    var lsfgFp16: Bool = false { didSet { commit(Self._lsfgFp16Config, lsfgFp16) } }
++    var lsfgFp16: Bool = true { didSet { commit(Self._lsfgFp16Config, lsfgFp16) } }
+     var lsfgFlowScale: Int = 100 { didSet { commit(Self._lsfgFlowScaleConfig, lsfgFlowScale) } }
+     var lsfgTargetRate: Int = 0 { didSet { commit(Self._lsfgTargetRateConfig, lsfgTargetRate) } }
+     var upscaleMultiplier: Float = 1.0 { didSet { commit(Self._upscaleMultiplierConfig, upscaleMultiplier) } }

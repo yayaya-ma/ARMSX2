@@ -227,7 +227,7 @@ final class SettingsStore {
     var lsfgMultiplier: Int = 2 { didSet { commit(Self._lsfgMultiplierConfig, lsfgMultiplier) } }
     var lsfgDllPath: String = "" { didSet { commit(Self._lsfgDllPathConfig, lsfgDllPath) } }
     var lsfgPerformance: Bool = true { didSet { commit(Self._lsfgPerformanceConfig, lsfgPerformance) } }
-    var lsfgFp16: Bool = false { didSet { commit(Self._lsfgFp16Config, lsfgFp16) } }
+    var lsfgFp16: Bool = true { didSet { commit(Self._lsfgFp16Config, lsfgFp16) } }
     var lsfgFlowScale: Int = 100 { didSet { commit(Self._lsfgFlowScaleConfig, lsfgFlowScale) } }
     var lsfgTargetRate: Int = 0 { didSet { commit(Self._lsfgTargetRateConfig, lsfgTargetRate) } }
     var upscaleMultiplier: Float = 1.0 { didSet { commit(Self._upscaleMultiplierConfig, upscaleMultiplier) } }

@@ -93,7 +93,7 @@ extension SettingsStore {
         bootOnly: true,
         codec: .bool)
     static let _lsfgFp16Config = Setting<Bool>(
-        section: "EmuCore/GS", key: "LsfgFp16", default: false,
+        section: "EmuCore/GS", key: "LsfgFp16", default: true,
         suppressible: false,
         bootOnly: true,
         codec: .bool)

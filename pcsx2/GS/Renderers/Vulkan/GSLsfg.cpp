@@ -445,6 +445,7 @@ namespace GSLsfg
 		u32 s_pace_window_n = 0, s_pace_window_late = 0;
 		u32 s_pace_late = 0, s_pace_seen = 0; // for the log line
 		u64 s_pace_log_ns = 0, s_pace_log_margin = 0;
+		bool s_pace_gate_logged = false; // one-time diagnostic of the pacing gate below
 
 		u64 MonotonicNs()
 		{
@@ -1482,6 +1483,22 @@ namespace GSLsfg
 		//    they display first. Presents issued on one queue are processed in call order, which
 		//    is what puts them on screen in that order without a semaphore between them.
 		u64 times[VideoCore::FrameGen::MAX_GENERATIONS + 1] = {};
+		if (!s_pace_gate_logged)
+		{
+			s_pace_gate_logged = true;
+			const bool timing_ext = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing;
+			Console.WriteLn("LSFG pacing gate: VK_GOOGLE_display_timing %s, refresh fn %s, past-timing fn %s.",
+				timing_ext ? "enabled" : "NOT enabled", vkGetRefreshCycleDurationGOOGLE ? "present" : "MISSING",
+				vkGetPastPresentationTimingGOOGLE ? "present" : "MISSING");
+			if (timing_ext && vkGetRefreshCycleDurationGOOGLE)
+			{
+				VkRefreshCycleDurationGOOGLE probe = {};
+				const VkResult probe_res =
+					vkGetRefreshCycleDurationGOOGLE(s_vk_device, swap_chain->GetSwapChain(), &probe);
+				Console.WriteLn("LSFG pacing gate: refresh query result %d, duration %.2f ms.",
+					static_cast<int>(probe_res), probe.refreshDuration / 1e6);
+			}
+		}
 		const bool paced = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing &&
 			vkGetRefreshCycleDurationGOOGLE && vkGetPastPresentationTimingGOOGLE &&
 			PaceFrame(swap_chain->GetSwapChain(), static_cast<u32>(acquired) + 1u, times);
