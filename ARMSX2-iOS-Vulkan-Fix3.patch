@@ -1,0 +1,21 @@
+diff --git a/platforms/ios/Runtime/HostImpls.mm b/platforms/ios/Runtime/HostImpls.mm
+index d08f48a..3285d0f 100644
+--- a/platforms/ios/Runtime/HostImpls.mm
++++ b/platforms/ios/Runtime/HostImpls.mm
+@@ -41,6 +41,7 @@
+ #import <QuartzCore/QuartzCore.h>
+ 
+ #include "IOSRuntime.h"
++#import "ARMSX2GameView.h" // full interface: IOSRuntime.h only forward-declares it
+ 
+ #pragma mark - namespace Host
+ namespace Host
+@@ -695,7 +696,7 @@ namespace CocoaTools {
+         __block void* layer = nullptr;
+         void (^fetchLayer)(void) = ^{
+             UIView* view = (__bridge UIView*)wi->window_handle;
+-            if (!view) view = (__bridge UIView*)g_gameRenderView;
++            if (!view) view = g_gameRenderView;
+             CALayer* backing = view ? [view layer] : nil;
+             if ([backing isKindOfClass:[CAMetalLayer class]])
+                 layer = (__bridge_retained void*)backing;
