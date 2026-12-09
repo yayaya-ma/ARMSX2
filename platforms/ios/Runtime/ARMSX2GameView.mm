@@ -73,7 +73,16 @@
     const CGFloat scale = [self armsx2NativeContentScale];
     self.contentScaleFactor = scale;
     self.layer.contentsScale = scale;
-    ((CAMetalLayer*)self.layer).contentsScale = scale;
+    CAMetalLayer *mtl = (CAMetalLayer*)self.layer;
+    mtl.contentsScale = scale;
+    // Ask for more drawables than the default three. MoltenVK reports this
+    // value as the surface's maxImageCount, and LSFG frame generation needs
+    // swap-chain images beyond the presented one: with only three, the
+    // acquire/present pipeline sustains two presents per three refreshes
+    // (80 of 120 Hz) and back-pressures the whole VM. The system clamps
+    // this to whatever it actually allows; the swap-chain log line shows
+    // the result.
+    mtl.maximumDrawableCount = 5;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];

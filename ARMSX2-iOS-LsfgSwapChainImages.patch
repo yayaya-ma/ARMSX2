@@ -1,0 +1,42 @@
+diff --git a/platforms/ios/Runtime/ARMSX2GameView.mm b/platforms/ios/Runtime/ARMSX2GameView.mm
+index 58a4a1c..01dc19d 100644
+--- a/platforms/ios/Runtime/ARMSX2GameView.mm
++++ b/platforms/ios/Runtime/ARMSX2GameView.mm
+@@ -73,7 +73,16 @@
+     const CGFloat scale = [self armsx2NativeContentScale];
+     self.contentScaleFactor = scale;
+     self.layer.contentsScale = scale;
+-    ((CAMetalLayer*)self.layer).contentsScale = scale;
++    CAMetalLayer *mtl = (CAMetalLayer*)self.layer;
++    mtl.contentsScale = scale;
++    // Ask for more drawables than the default three. MoltenVK reports this
++    // value as the surface's maxImageCount, and LSFG frame generation needs
++    // swap-chain images beyond the presented one: with only three, the
++    // acquire/present pipeline sustains two presents per three refreshes
++    // (80 of 120 Hz) and back-pressures the whole VM. The system clamps
++    // this to whatever it actually allows; the swap-chain log line shows
++    // the result.
++    mtl.maximumDrawableCount = 5;
+ }
+ - (void)layoutSubviews {
+     [super layoutSubviews];
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+index 395c0e5..f675c42 100644
+--- a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+@@ -817,6 +817,15 @@ bool VKSwapChain::CreateSwapChain()
+ 	{
+ 		const u32 extra = std::max<u32>(GSConfig.LsfgMultiplier, 2u) - 1u;
+ 		desired_image_count = std::max(desired_image_count, surface_capabilities.minImageCount + extra);
++		// CAMetalLayer drawables recycle a refresh later than desktop WSI
++		// images (one displaying, the rest queued in the compositor), so on
++		// the MacOS surface type — which is what iOS presents through — one
++		// spare is not enough to keep two presents per game frame fed at
++		// 120 Hz: the pipeline settles at two presents per three refreshes
++		// and the acquire wait throttles the VM. Ask for one more; the
++		// clamp below still lets the surface have the final say.
++		if (m_window_info.type == WindowInfo::Type::MacOS)
++			desired_image_count += 1;
+ 	}
+ 
+ 	u32 image_count = std::clamp<u32>(
