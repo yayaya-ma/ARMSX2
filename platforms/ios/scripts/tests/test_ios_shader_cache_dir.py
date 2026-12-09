@@ -62,7 +62,7 @@ class ShaderCacheDirectoryPolicy(unittest.TestCase):
             added,
             f"AppDelegate.mm has new stderr markers {sorted(added)} outside KNOWN_TAGS")
 
-    def test_the_cargo_feature_set_still_builds_metal_only(self):
+    def test_the_cargo_feature_set_still_builds_metal_and_vulkan_only(self):
         cmake = LIBRASHADER_CMAKE.read_text(encoding="utf-8")
         code = "\n".join(l for l in cmake.split("\n") if not l.lstrip().startswith("#"))
 
@@ -72,8 +72,9 @@ class ShaderCacheDirectoryPolicy(unittest.TestCase):
             "runtimes that use librashader-cache")
         features = set(re.findall(r"--features\s+(\S+)", code))
         self.assertEqual(
-            features, {"runtime-metal"},
-            f"the librashader cargo features are {sorted(features)}, not only runtime-metal")
+            features, {"runtime-metal,runtime-vulkan"},
+            f"the librashader cargo features are {sorted(features)}, not metal+vulkan only: "
+            "extra runtimes can pull in librashader-cache, which the iOS build must not enable")
 
 
 if __name__ == "__main__":

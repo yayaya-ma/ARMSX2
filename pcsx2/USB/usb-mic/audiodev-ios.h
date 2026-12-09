@@ -8,8 +8,11 @@
 #include "USB/USB.h"
 #include "audiodev.h"
 
+#include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace usb_mic
@@ -46,6 +49,19 @@ namespace usb_mic
 			void ResetBuffers();
 
 		private:
+			// Lazy capture: Start() only records the request. The audio
+			// session switch and the AVAudioEngine start on the first
+			// GetFrames()/GetBuffer() call (i.e. the first time the game
+			// actually polls the microphone) and stop again after a few
+			// seconds without polls, so a selected-but-unused mic device
+			// costs nothing in games that never touch it.
+			bool StartEngine();
+			void StopEngine();
+			void EnsureStarted();
+			void NoteUse();
+			void WatchdogLoop();
+
+		private:
 			u32 mSampleRate = 48000;
 			u32 mLatency = 50;
 			std::string mDeviceName;
@@ -57,6 +73,14 @@ namespace usb_mic
 			void* mEngine = nullptr;
 			void* mConverter = nullptr;
 			bool mRunning = false;
+
+			bool mStartRequested = false;
+			bool mSessionSwitched = false;
+			std::mutex mStateMutex;
+			std::atomic<bool> mAlive{true};
+			std::atomic<std::chrono::steady_clock::time_point> mLastUse{std::chrono::steady_clock::now()};
+			std::chrono::steady_clock::time_point mLastStartAttempt{};
+			std::thread mWatchdog;
 
 			RingBuffer mBuffer;
 			std::mutex mMutex;

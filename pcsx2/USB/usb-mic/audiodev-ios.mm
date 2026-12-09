@@ -26,6 +26,9 @@ namespace usb_mic
 		IOSAudioDevice::~IOSAudioDevice()
 		{
 			Stop();
+			mAlive = false;
+			if (mWatchdog.joinable())
+				mWatchdog.join();
 		}
 
 		std::vector<std::pair<std::string, std::string>> IOSAudioDevice::GetDeviceList(bool input)
@@ -39,8 +42,26 @@ namespace usb_mic
 
 		bool IOSAudioDevice::Start()
 		{
+			if (mAudioDir != AUDIODIR_SOURCE)
+			{
+				Console.Error("(audiodev_ios) Output streams are not supported on iOS.");
+				return false;
+			}
+
+			// Lazy: only record the request here. Switching the shared
+			// audio session to PlayAndRecord and running the capture
+			// engine from VM boot made every game heavier whenever a mic
+			// device was merely selected, including games that never read
+			// the microphone. The engine starts on first actual use (see
+			// EnsureStarted()) and stops when use ceases.
+			mStartRequested = true;
+			return true;
+		}
+
+		bool IOSAudioDevice::StartEngine()
+		{
 			if (mRunning)
-				Stop();
+				StopEngine();
 
 			if (mAudioDir != AUDIODIR_SOURCE)
 			{
@@ -66,6 +87,7 @@ namespace usb_mic
 				Console.Error("(audiodev_ios) setActive failed: %s", session_error.localizedDescription.UTF8String);
 				return false;
 			}
+			mSessionSwitched = true;
 
 			AVAudioEngine* engine = [[AVAudioEngine alloc] init];
 			AVAudioInputNode* input = engine.inputNode;
@@ -147,12 +169,22 @@ namespace usb_mic
 			mEngine = (__bridge void*)engine;
 			mConverter = (__bridge void*)converter;
 			mRunning = true;
+			NoteUse();
+			if (!mWatchdog.joinable())
+				mWatchdog = std::thread([this]() { WatchdogLoop(); });
 			Console.WriteLn("(audiodev_ios) Capturing '%s' at %u Hz (%u ch) from a %.0f Hz route.",
 				mDeviceName.c_str(), mSampleRate, mChannels, hw_format.sampleRate);
 			return true;
 		}
 
 		void IOSAudioDevice::Stop()
+		{
+			mStartRequested = false;
+			std::lock_guard<std::mutex> lk(mStateMutex);
+			StopEngine();
+		}
+
+		void IOSAudioDevice::StopEngine()
 		{
 			if (mEngine)
 			{
@@ -168,10 +200,70 @@ namespace usb_mic
 				mConverter = nullptr;
 			}
 			mRunning = false;
+
+			if (mSessionSwitched)
+			{
+				// Hand the shared session back to plain playback so the
+				// frontend's audio leaves the record-capable route. No
+				// setActive: the frontend keeps the session alive itself.
+				mSessionSwitched = false;
+				NSError* restore_error = nil;
+				[[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+													   error:&restore_error];
+				if (restore_error)
+					Console.Warning("(audiodev_ios) session restore failed: %s",
+						restore_error.localizedDescription.UTF8String);
+			}
+		}
+
+		void IOSAudioDevice::NoteUse()
+		{
+			mLastUse = std::chrono::steady_clock::now();
+		}
+
+		void IOSAudioDevice::EnsureStarted()
+		{
+			NoteUse();
+			if (!mStartRequested || mRunning)
+				return;
+
+			std::lock_guard<std::mutex> lk(mStateMutex);
+			if (!mStartRequested || mRunning)
+				return;
+
+			// A failed start (no mic route yet) is retried at most every
+			// few seconds instead of on every USB poll.
+			const auto now = std::chrono::steady_clock::now();
+			if (now - mLastStartAttempt < std::chrono::seconds(5))
+				return;
+			mLastStartAttempt = now;
+			StartEngine();
+		}
+
+		void IOSAudioDevice::WatchdogLoop()
+		{
+			while (mAlive)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+				if (!mAlive)
+					break;
+				if (!mRunning)
+					continue;
+				const auto idle = std::chrono::steady_clock::now() - mLastUse.load();
+				if (idle < std::chrono::seconds(4))
+					continue;
+				std::lock_guard<std::mutex> lk(mStateMutex);
+				if (mRunning && std::chrono::steady_clock::now() - mLastUse.load() >= std::chrono::seconds(4))
+				{
+					Console.WriteLn("(audiodev_ios) Microphone idle; stopping capture and restoring the audio session.");
+					StopEngine();
+				}
+			}
 		}
 
 		uint32_t IOSAudioDevice::GetBuffer(short* buff, uint32_t frames)
 		{
+			EnsureStarted();
 			if (!mRunning)
 				return 0;
 
@@ -189,6 +281,7 @@ namespace usb_mic
 
 		bool IOSAudioDevice::GetFrames(uint32_t* size)
 		{
+			EnsureStarted();
 			if (!mRunning)
 			{
 				*size = 0;
@@ -202,14 +295,18 @@ namespace usb_mic
 
 		void IOSAudioDevice::SetResampling(int samplerate)
 		{
+			// Engine-level stop/start only: the public Stop() would clear
+			// the lazy start request that Start() recorded at device open.
+			std::lock_guard<std::mutex> lk(mStateMutex);
 			const bool was_started = mRunning;
 
-			Stop();
+			if (was_started)
+				StopEngine();
 
 			mSampleRate = static_cast<u32>(samplerate);
 
 			if (was_started)
-				Start();
+				StartEngine();
 
 			ResetBuffers();
 		}
