@@ -82,6 +82,14 @@ project(ARMSX2iOS VERSION ${ARMSX2_VERSION} LANGUAGES C CXX)
 
 add_compile_definitions(ARMSX2_VERSION_STR="${ARMSX2_VERSION}")
 
+if(ARMSX2_IOS_VULKAN)
+	# GSDeviceVK references VK_KHR_portability_subset (advertised by
+	# MoltenVK); the vendored Vulkan headers only expose its name under
+	# VK_ENABLE_BETA_EXTENSIONS, which the desktop Apple build gets from
+	# its toolchain headers but the vendored ones do not.
+	add_compile_definitions(VK_ENABLE_BETA_EXTENSIONS)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	set(_M_ARM64 TRUE)
 	set(_M_X86 FALSE)
