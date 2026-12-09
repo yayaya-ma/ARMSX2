@@ -75,6 +75,26 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
 
     const f32 target_rate = FrameGenSettings::TargetRate();
 
+    if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
+        Stabilize(now);
+        return {};
+    }
+
+    // ★ Update the smoothed interval BEFORE the burst check, not after it.
+    // In the original order a hitch drags the average up (one 100 ms frame
+    // moves it from 16.7 ms to ~37 ms), the burst threshold (3x the smoothed
+    // rate) then falls below the game's steady frame rate, and every normal
+    // frame is classified as a burst — which returns early, so the average
+    // is never updated again and the pacer refuses generations forever
+    // until the game happens to run slower than the poisoned threshold.
+    // Feeding every frame into the average first keeps the estimate able to
+    // recover within a few frames; a genuine burst (several frames inside
+    // one smoothed interval) still trips the check.
+    smoothed_interval = smoothed_interval > 0.0f
+                            ? smoothed_interval +
+                                  (interval_seconds - smoothed_interval) * INTERVAL_SMOOTHING
+                            : interval_seconds;
+
     if (smoothed_interval > 0.0f) {
         f32 burst_threshold = BURST_CADENCE_RATIO / smoothed_interval;
         if (target_rate > 0.0f) {
@@ -86,16 +106,6 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
             return {};
         }
     }
-
-    if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
-        Stabilize(now);
-        return {};
-    }
-
-    smoothed_interval = smoothed_interval > 0.0f
-                            ? smoothed_interval +
-                                  (interval_seconds - smoothed_interval) * INTERVAL_SMOOTHING
-                            : interval_seconds;
 
     if (previous_generations == 0) {
         const f32 measured = 1.0f / smoothed_interval;
