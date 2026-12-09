@@ -93,7 +93,7 @@ jobs:
       # so VKLoader can dlopen it at run time. The script verifies the
       # release tarball's sha256 and is a no-op once staged.
       - name: Fetch MoltenVK
-        run: platforms/ios/scripts/fetch-moltenvk.sh
+        run: bash platforms/ios/scripts/fetch-moltenvk.sh
 
       - name: Build unsigned IPA
         env:

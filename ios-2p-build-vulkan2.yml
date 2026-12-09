@@ -1,0 +1,109 @@
+# iOS 2P Build — fork-only workflow that builds the patched ARMSX2 iOS IPA.
+#
+# *** Vulkan/LSFG edition: this file REPLACES the previous ios-2p-build.yml.
+# Place it at .github/workflows/ios-2p-build.yml in your fork (overwriting
+# the old one), after applying ARMSX2-iOS-Vulkan.patch. Two steps are new:
+# fetching shaderc's third-party sources (the Vulkan core build stops
+# without them) and fetching the pinned MoltenVK framework for embedding.
+#
+# Place this file at .github/workflows/ios-2p-build.yml in your fork of
+# ARMSX2/ARMSX2 (after applying ARMSX2-iOS-2P.patch). It runs automatically
+# on every push to master, and can also be run manually from the Actions
+# tab ("iOS 2P Build" -> Run workflow). The unsigned IPA appears as
+# the "ARMSX2-iOS-2P" artifact on the finished run.
+#
+# Steps mirror the upstream Nightly iOS job, minus the fork gate and the
+# RetroAchievements client identity (fork builds stay softcore). The app is
+# built with its own bundle ID so it installs beside the stable ARMSX2
+# instead of replacing it.
+name: iOS 2P Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-2p-build
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS IPA with 1P/2P settings (unsigned)
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Select Xcode
+        run: sudo xcode-select -switch /Applications/Xcode.app
+
+      - name: Run 1P/2P source tests
+        working-directory: platforms/ios/scripts/tests
+        run: python3 -m unittest test_ios_touch_player_ports -v
+
+      # librashader is built by cargo for iOS; without this target CMake turns shader
+      # support off and the app hides Shaders, while the build still passes.
+      - name: Install Rust iOS target
+        run: rustup target add aarch64-apple-ios
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Compute the core cache key
+        id: core-key
+        run: echo "key=ios-core-device-$({ xcodebuild -version; echo "${ImageOS:-}-${ImageVersion:-}"; cmake --version | head -1; ninja --version; rustc --version; git rev-parse HEAD:pcsx2 HEAD:common HEAD:3rdparty HEAD:cmake HEAD:bin/resources/shaders HEAD:platforms/android/app/src/main/cpp/3rdparty HEAD:platforms/ios/CMakeLists.txt HEAD:platforms/ios/cmake HEAD:platforms/ios/3rdparty HEAD:platforms/ios/patches HEAD:platforms/ios/scripts/build-ios-core.sh; } | shasum | cut -c1-40)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the prebuilt core
+        id: core-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: platforms/ios/build/core-device
+          key: ${{ steps.core-key.outputs.key }}
+
+      # A restored core is older than a fresh checkout, so Ninja would rebuild all of it.
+      - name: Age the checkout behind the prebuilt core
+        run: find . -path ./.git -prune -o -path ./platforms/ios/build -prune -o -exec touch -h -t 200001010000 {} +
+
+      # shaderc's third-party sources (glslang / SPIRV-Tools / SPIRV-Headers)
+      # are not in git, and the Vulkan core build stops without them. Only
+      # needed when the core actually rebuilds, i.e. on a cache miss. Same
+      # sync the upstream Android jobs run before building.
+      - name: Fetch shaderc third-party sources
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        working-directory: platforms/android/app/src/main/cpp/3rdparty/shaderc
+        run: python3 utils/git-sync-deps
+
+      - name: Build the prebuilt core
+        run: platforms/ios/scripts/build-ios-core.sh device
+
+      - name: Save the prebuilt core
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: platforms/ios/build/core-device
+          key: ${{ steps.core-key.outputs.key }}
+
+      # MoltenVK is not vendored: the app embeds the pinned dynamic framework
+      # so VKLoader can dlopen it at run time. The script verifies the
+      # release tarball's sha256 and is a no-op once staged.
+      - name: Fetch MoltenVK
+        run: bash platforms/ios/scripts/fetch-moltenvk.sh
+
+      - name: Build unsigned IPA
+        env:
+          BUNDLE_ID: com.armsx2.ios.2p
+          DISPLAY_NAME: ARMSX2 2P
+        run: VERSION_SUFFIX="-2p.$(date -u +%Y%m%d.%H%M)" ./platforms/ios/scripts/build-ios-ipa.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: ARMSX2-iOS-2P
+          path: platforms/ios/build/device/ARMSX2-iOS-unsigned.ipa
+          if-no-files-found: error
