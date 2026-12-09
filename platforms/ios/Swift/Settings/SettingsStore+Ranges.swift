@@ -22,6 +22,7 @@ extension SettingsStore {
     static let emulatorVolumeRange = 0...150
     static let shadeBoostRange = 1...100
     static let casSharpnessRange = 0...100
+    static let lsfgFlowScaleRange = 25...100
     static let cpuSpriteRenderBwRange = 0...10
     static let defaultOsdPerformancePosition = 3
     static let emulationOnlyModeDelayRange = 0...15

@@ -48,6 +48,11 @@ extension NumberSetting {
         "CAS Sharpness", in: SettingsStore.casSharpnessRange, format: .percent,
         detents: [0, 25, 50, 75, 100], default: 50)
 
+    /// LSFG flow (optical flow resolution) scale; 100 is full quality.
+    static let lsfgFlowScale = NumberSetting(
+        "Flow Scale", in: SettingsStore.lsfgFlowScaleRange, format: .percent,
+        detents: [25, 50, 75, 100], default: 100)
+
     static let shadeBoostBrightness = shadeBoost("Brightness")
     static let shadeBoostContrast = shadeBoost("Contrast")
     static let shadeBoostSaturation = shadeBoost("Saturation")

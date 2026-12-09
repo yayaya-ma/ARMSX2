@@ -1,0 +1,413 @@
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+index 5ac8d2c..5f0ae19 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Graphics.swift
+@@ -69,6 +69,44 @@ extension SettingsStore {
+         suppressible: false,
+         bootOnly: true,
+         codec: .int)
++    // LSFG frame generation lives in the Vulkan present path and the core
++    // reads these at GS device creation, so they are boot-only like the
++    // renderer itself.
++    static let _lsfgEnabledConfig = Setting<Bool>(
++        section: "EmuCore/GS", key: "LsfgEnabled", default: false,
++        suppressible: false,
++        bootOnly: true,
++        codec: .bool)
++    static let _lsfgMultiplierConfig = Setting<Int>(
++        section: "EmuCore/GS", key: "LsfgMultiplier", default: 2,
++        suppressible: false,
++        bootOnly: true,
++        codec: .int(in: 2...4))
++    static let _lsfgDllPathConfig = Setting<String>(
++        section: "EmuCore/GS", key: "LsfgDllPath", default: "",
++        suppressible: false,
++        bootOnly: true,
++        codec: .string)
++    static let _lsfgPerformanceConfig = Setting<Bool>(
++        section: "EmuCore/GS", key: "LsfgPerformance", default: true,
++        suppressible: false,
++        bootOnly: true,
++        codec: .bool)
++    static let _lsfgFp16Config = Setting<Bool>(
++        section: "EmuCore/GS", key: "LsfgFp16", default: false,
++        suppressible: false,
++        bootOnly: true,
++        codec: .bool)
++    static let _lsfgFlowScaleConfig = Setting<Int>(
++        section: "EmuCore/GS", key: "LsfgFlowScale", default: 100,
++        suppressible: false,
++        bootOnly: true,
++        codec: .int(in: SettingsStore.lsfgFlowScaleRange))
++    static let _lsfgTargetRateConfig = Setting<Int>(
++        section: "EmuCore/GS", key: "LsfgTargetRate", default: 0,
++        suppressible: false,
++        bootOnly: true,
++        codec: .int(in: 0...240))
+     static let _upscaleMultiplierConfig = Setting<Float>(
+         section: "EmuCore/GS", key: "upscale_multiplier", default: 1.0,
+         suppressible: false,
+diff --git a/platforms/ios/Swift/Settings/SettingsStore.swift b/platforms/ios/Swift/Settings/SettingsStore.swift
+index 66e86aa..20118ac 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore.swift
+@@ -223,6 +223,13 @@ final class SettingsStore {
+     var gameFixes: [String: Bool] = [:]
+ 
+     var renderer: Int = 17 { didSet { commit(Self._rendererConfig, renderer) } }
++    var lsfgEnabled: Bool = false { didSet { commit(Self._lsfgEnabledConfig, lsfgEnabled) } }
++    var lsfgMultiplier: Int = 2 { didSet { commit(Self._lsfgMultiplierConfig, lsfgMultiplier) } }
++    var lsfgDllPath: String = "" { didSet { commit(Self._lsfgDllPathConfig, lsfgDllPath) } }
++    var lsfgPerformance: Bool = true { didSet { commit(Self._lsfgPerformanceConfig, lsfgPerformance) } }
++    var lsfgFp16: Bool = false { didSet { commit(Self._lsfgFp16Config, lsfgFp16) } }
++    var lsfgFlowScale: Int = 100 { didSet { commit(Self._lsfgFlowScaleConfig, lsfgFlowScale) } }
++    var lsfgTargetRate: Int = 0 { didSet { commit(Self._lsfgTargetRateConfig, lsfgTargetRate) } }
+     var upscaleMultiplier: Float = 1.0 { didSet { commit(Self._upscaleMultiplierConfig, upscaleMultiplier) } }
+     var vsyncQueueSize: Int = 8 { didSet {
+         commit(Self._vsyncQueueSizeConfig, vsyncQueueSize)
+@@ -579,6 +586,13 @@ final class SettingsStore {
+         renderer = initialRenderer
+         Self._rendererConfig.write(initialRenderer)
+ #endif
++        lsfgEnabled = Self._lsfgEnabledConfig.load()
++        lsfgMultiplier = Self._lsfgMultiplierConfig.load()
++        lsfgDllPath = Self._lsfgDllPathConfig.load()
++        lsfgPerformance = Self._lsfgPerformanceConfig.load()
++        lsfgFp16 = Self._lsfgFp16Config.load()
++        lsfgFlowScale = Self._lsfgFlowScaleConfig.load()
++        lsfgTargetRate = Self._lsfgTargetRateConfig.load()
+         upscaleMultiplier = Self._upscaleMultiplierConfig.load()
+         vsyncQueueSize = Self._vsyncQueueSizeConfig.load()
+         textureFiltering = Self._textureFilteringConfig.load()
+diff --git a/platforms/ios/Swift/Settings/SettingsStore+Ranges.swift b/platforms/ios/Swift/Settings/SettingsStore+Ranges.swift
+index 3d4c4a3..2030b29 100644
+--- a/platforms/ios/Swift/Settings/SettingsStore+Ranges.swift
++++ b/platforms/ios/Swift/Settings/SettingsStore+Ranges.swift
+@@ -22,6 +22,7 @@ extension SettingsStore {
+     static let emulatorVolumeRange = 0...150
+     static let shadeBoostRange = 1...100
+     static let casSharpnessRange = 0...100
++    static let lsfgFlowScaleRange = 25...100
+     static let cpuSpriteRenderBwRange = 0...10
+     static let defaultOsdPerformancePosition = 3
+     static let emulationOnlyModeDelayRange = 0...15
+diff --git a/platforms/ios/Swift/Settings/NumberSettings.swift b/platforms/ios/Swift/Settings/NumberSettings.swift
+index 24d4649..adecf8d 100644
+--- a/platforms/ios/Swift/Settings/NumberSettings.swift
++++ b/platforms/ios/Swift/Settings/NumberSettings.swift
+@@ -48,6 +48,11 @@ extension NumberSetting {
+         "CAS Sharpness", in: SettingsStore.casSharpnessRange, format: .percent,
+         detents: [0, 25, 50, 75, 100], default: 50)
+ 
++    /// LSFG flow (optical flow resolution) scale; 100 is full quality.
++    static let lsfgFlowScale = NumberSetting(
++        "Flow Scale", in: SettingsStore.lsfgFlowScaleRange, format: .percent,
++        detents: [25, 50, 75, 100], default: 100)
++
+     static let shadeBoostBrightness = shadeBoost("Brightness")
+     static let shadeBoostContrast = shadeBoost("Contrast")
+     static let shadeBoostSaturation = shadeBoost("Saturation")
+diff --git a/platforms/ios/Swift/Settings/GraphicsSettingsView.swift b/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
+index fc44d42..a88b6b1 100644
+--- a/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
++++ b/platforms/ios/Swift/Settings/GraphicsSettingsView.swift
+@@ -2,14 +2,33 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ import SwiftUI
++import UniformTypeIdentifiers
+ 
+ struct GraphicsSettingsView: View {
++    /// Copies the picked Lossless.dll into Documents and points the core at
++    /// it. The picker hands us a copy (asCopy), so no security scope is
++    /// needed to read the source.
++    private func importLosslessDll(from source: URL) {
++        let destination = URL.documentsDirectory.appendingPathComponent("Lossless.dll")
++        do {
++            if FileManager.default.fileExists(atPath: destination.path) {
++                try FileManager.default.removeItem(at: destination)
++            }
++            try FileManager.default.copyItem(at: source, to: destination)
++            settings.lsfgDllPath = destination.path
++        } catch {
++            lsfgImportError = error.localizedDescription
++        }
++    }
++
+     @State private var settings = SettingsStore.shared
+     @State private var session = GameSession.shared
+     @State private var showingShaderSettings = false
+     @State private var showShaderCacheClearConfirm = false
+     @State private var shaderCacheResult: String?
+     @State private var showShaderCacheResult = false
++    @State private var showLsfgDllPicker = false
++    @State private var lsfgImportError: String?
+ 
+     // Returning to the menu only pauses the VM, so a game can still be loaded
+     // while this screen is open. Switching renderer then sends the next settings
+@@ -159,6 +178,57 @@ struct GraphicsSettingsView: View {
+                     .foregroundStyle(.secondary)
+             }
+ 
++            Section {
++                Toggle(settings.localized("Enable Frame Generation"), isOn: $settings.lsfgEnabled)
++                if settings.lsfgEnabled {
++                    Picker(settings.localized("Multiplier"), selection: $settings.lsfgMultiplier) {
++                        Text("×2").tag(2)
++                        Text("×3").tag(3)
++                        Text("×4").tag(4)
++                    }
++                    Toggle(settings.localized("Performance Mode"), isOn: $settings.lsfgPerformance)
++                    Toggle(settings.localized("Use FP16 Shaders"), isOn: $settings.lsfgFp16)
++                    NumberRow(.lsfgFlowScale, value: $settings.lsfgFlowScale, settings: settings)
++                    Picker(settings.localized("Target Frame Rate"), selection: $settings.lsfgTargetRate) {
++                        Text(settings.localized("Fixed (Multiplier)")).tag(0)
++                        Text("60 Hz").tag(60)
++                        Text("90 Hz").tag(90)
++                        Text("120 Hz").tag(120)
++                    }
++                }
++                if settings.lsfgDllPath.isEmpty {
++                    Text(settings.localized("Lossless.dll not imported"))
++                        .font(.caption)
++                        .foregroundStyle(.secondary)
++                } else {
++                    Text(URL(fileURLWithPath: settings.lsfgDllPath).lastPathComponent)
++                        .font(.caption)
++                        .foregroundStyle(.secondary)
++                }
++                Button {
++                    showLsfgDllPicker = true
++                } label: {
++                    Label(settings.localized("Import Lossless.dll"), systemImage: "square.and.arrow.down")
++                }
++                .sheet(isPresented: $showLsfgDllPicker) {
++                    ImportDocumentPicker(allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
++                        showLsfgDllPicker = false
++                        if case .success(let urls) = result, let source = urls.first {
++                            importLosslessDll(from: source)
++                        }
++                    }
++                }
++                if let lsfgImportError {
++                    Text(lsfgImportError)
++                        .font(.caption)
++                        .foregroundStyle(.red)
++                }
++            } header: {
++                Text(settings.localized("Frame Generation (LSFG)"))
++            } footer: {
++                Text(settings.localized("Frame generation inserts interpolated frames using the shaders in Lossless.dll from your own Lossless Scaling installation. It only works with the Vulkan renderer. Requires restart."))
++            }
++
+             Section(settings.localized("Upscaling")) {
+                 Picker(settings.localized("Internal Resolution"), selection: $settings.upscaleMultiplier) {
+                     ForEach(UpscaleOptions.all, id: \.id) { option in
+diff --git a/platforms/ios/assets/resources/Localizable.xcstrings b/platforms/ios/assets/resources/Localizable.xcstrings
+index d1f1b6d..abc3033 100644
+--- a/platforms/ios/assets/resources/Localizable.xcstrings
++++ b/platforms/ios/assets/resources/Localizable.xcstrings
+@@ -1299,6 +1299,17 @@
+         }
+       }
+     },
++    "Frame generation inserts interpolated frames using the shaders in Lossless.dll from your own Lossless Scaling installation. It only works with the Vulkan renderer. Requires restart." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "フレーム生成は、あなたのLossless Scalingに含まれるLossless.dllのシェーダーを使って補間フレームを挿入します。Vulkanレンダラーでのみ動作します。再起動が必要です。"
++          }
++        }
++      }
++    },
+     "Freeze" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -1948,6 +1959,17 @@
+         }
+       }
+     },
++    "Lossless.dll not imported" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Lossless.dllが取り込まれていません"
++          }
++        }
++      }
++    },
+     "Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply." : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -11979,6 +12001,17 @@
+         }
+       }
+     },
++    "Enable Frame Generation" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "フレーム生成を有効化"
++          }
++        }
++      }
++    },
+     "Enable PNACH Cheats" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -12906,6 +12939,28 @@
+         }
+       }
+     },
++    "Fixed (Multiplier)" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "固定（倍率どおり）"
++          }
++        }
++      }
++    },
++    "Flow Scale" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "フロースケール"
++          }
++        }
++      }
++    },
+     "Format" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -12976,6 +13031,17 @@
+         }
+       }
+     },
++    "Frame Generation (LSFG)" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "フレーム生成 (LSFG)"
++          }
++        }
++      }
++    },
+     "Frame Limiter" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -15426,6 +15492,17 @@
+     },
+     "Import loose PNG/JPG/WebP button images, a full portrait/landscape controller image, or a zipped skin pack. Button files can be named cross, circle, square, triangle, up, down, left, right, L1, R1, L2, R2, start, select, analog_base, or analog_stick." : {
+ 
++    },
++    "Import Lossless.dll" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Lossless.dllを取り込む"
++          }
++        }
++      }
+     },
+     "Import PNACH / 60 FPS Patch" : {
+       "extractionState" : "manual",
+@@ -18181,6 +18258,17 @@
+     "More for %@" : {
+       "extractionState" : "manual"
+     },
++    "Multiplier" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "倍率"
++          }
++        }
++      }
++    },
+     "Multitap" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -21072,6 +21160,17 @@
+         }
+       }
+     },
++    "Performance Mode" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "パフォーマンスモード"
++          }
++        }
++      }
++    },
+     "Performance Overlay" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -28626,6 +28725,17 @@
+         }
+       }
+     },
++    "Target Frame Rate" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "目標フレームレート"
++          }
++        }
++      }
++    },
+     "Test Controller Rumble" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -31309,6 +31419,17 @@
+         }
+       }
+     },
++    "Use FP16 Shaders" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "FP16シェーダーを使う"
++          }
++        }
++      }
++    },
+     "Use Full Interpreter Preset" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/platforms/ios/scripts/tests/test_ios_localization_parity.py b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+index 25cd2d7..89159b7 100644
+--- a/platforms/ios/scripts/tests/test_ios_localization_parity.py
++++ b/platforms/ios/scripts/tests/test_ios_localization_parity.py
+@@ -23,7 +23,7 @@ class TestLocalizationParity(unittest.TestCase):
+         self.assertEqual(data.get("version"), "1.1")
+         self.assertEqual(data.get("sourceLanguage"), "en")
+         self.assertIn("strings", data)
+-        self.assertEqual(len(data["strings"]), 786)
++        self.assertEqual(len(data["strings"]), 797)
+ 
+     def test_info_plist_cfbundlelocalizations(self):
+         self.assertTrue(INFO_PLIST_PATH.exists(), f"Missing {INFO_PLIST_PATH}")

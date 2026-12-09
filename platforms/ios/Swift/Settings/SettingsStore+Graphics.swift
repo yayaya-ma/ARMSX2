@@ -69,6 +69,44 @@ extension SettingsStore {
         suppressible: false,
         bootOnly: true,
         codec: .int)
+    // LSFG frame generation lives in the Vulkan present path and the core
+    // reads these at GS device creation, so they are boot-only like the
+    // renderer itself.
+    static let _lsfgEnabledConfig = Setting<Bool>(
+        section: "EmuCore/GS", key: "LsfgEnabled", default: false,
+        suppressible: false,
+        bootOnly: true,
+        codec: .bool)
+    static let _lsfgMultiplierConfig = Setting<Int>(
+        section: "EmuCore/GS", key: "LsfgMultiplier", default: 2,
+        suppressible: false,
+        bootOnly: true,
+        codec: .int(in: 2...4))
+    static let _lsfgDllPathConfig = Setting<String>(
+        section: "EmuCore/GS", key: "LsfgDllPath", default: "",
+        suppressible: false,
+        bootOnly: true,
+        codec: .string)
+    static let _lsfgPerformanceConfig = Setting<Bool>(
+        section: "EmuCore/GS", key: "LsfgPerformance", default: true,
+        suppressible: false,
+        bootOnly: true,
+        codec: .bool)
+    static let _lsfgFp16Config = Setting<Bool>(
+        section: "EmuCore/GS", key: "LsfgFp16", default: false,
+        suppressible: false,
+        bootOnly: true,
+        codec: .bool)
+    static let _lsfgFlowScaleConfig = Setting<Int>(
+        section: "EmuCore/GS", key: "LsfgFlowScale", default: 100,
+        suppressible: false,
+        bootOnly: true,
+        codec: .int(in: SettingsStore.lsfgFlowScaleRange))
+    static let _lsfgTargetRateConfig = Setting<Int>(
+        section: "EmuCore/GS", key: "LsfgTargetRate", default: 0,
+        suppressible: false,
+        bootOnly: true,
+        codec: .int(in: 0...240))
     static let _upscaleMultiplierConfig = Setting<Float>(
         section: "EmuCore/GS", key: "upscale_multiplier", default: 1.0,
         suppressible: false,

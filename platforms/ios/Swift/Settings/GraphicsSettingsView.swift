@@ -2,14 +2,33 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct GraphicsSettingsView: View {
+    /// Copies the picked Lossless.dll into Documents and points the core at
+    /// it. The picker hands us a copy (asCopy), so no security scope is
+    /// needed to read the source.
+    private func importLosslessDll(from source: URL) {
+        let destination = URL.documentsDirectory.appendingPathComponent("Lossless.dll")
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: source, to: destination)
+            settings.lsfgDllPath = destination.path
+        } catch {
+            lsfgImportError = error.localizedDescription
+        }
+    }
+
     @State private var settings = SettingsStore.shared
     @State private var session = GameSession.shared
     @State private var showingShaderSettings = false
     @State private var showShaderCacheClearConfirm = false
     @State private var shaderCacheResult: String?
     @State private var showShaderCacheResult = false
+    @State private var showLsfgDllPicker = false
+    @State private var lsfgImportError: String?
 
     // Returning to the menu only pauses the VM, so a game can still be loaded
     // while this screen is open. Switching renderer then sends the next settings
@@ -157,6 +176,57 @@ struct GraphicsSettingsView: View {
                 Text(settings.localized("Deletes downloaded achievement images and other files the emulator can rebuild."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle(settings.localized("Enable Frame Generation"), isOn: $settings.lsfgEnabled)
+                if settings.lsfgEnabled {
+                    Picker(settings.localized("Multiplier"), selection: $settings.lsfgMultiplier) {
+                        Text("×2").tag(2)
+                        Text("×3").tag(3)
+                        Text("×4").tag(4)
+                    }
+                    Toggle(settings.localized("Performance Mode"), isOn: $settings.lsfgPerformance)
+                    Toggle(settings.localized("Use FP16 Shaders"), isOn: $settings.lsfgFp16)
+                    NumberRow(.lsfgFlowScale, value: $settings.lsfgFlowScale, settings: settings)
+                    Picker(settings.localized("Target Frame Rate"), selection: $settings.lsfgTargetRate) {
+                        Text(settings.localized("Fixed (Multiplier)")).tag(0)
+                        Text("60 Hz").tag(60)
+                        Text("90 Hz").tag(90)
+                        Text("120 Hz").tag(120)
+                    }
+                }
+                if settings.lsfgDllPath.isEmpty {
+                    Text(settings.localized("Lossless.dll not imported"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(URL(fileURLWithPath: settings.lsfgDllPath).lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    showLsfgDllPicker = true
+                } label: {
+                    Label(settings.localized("Import Lossless.dll"), systemImage: "square.and.arrow.down")
+                }
+                .sheet(isPresented: $showLsfgDllPicker) {
+                    ImportDocumentPicker(allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                        showLsfgDllPicker = false
+                        if case .success(let urls) = result, let source = urls.first {
+                            importLosslessDll(from: source)
+                        }
+                    }
+                }
+                if let lsfgImportError {
+                    Text(lsfgImportError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text(settings.localized("Frame Generation (LSFG)"))
+            } footer: {
+                Text(settings.localized("Frame generation inserts interpolated frames using the shaders in Lossless.dll from your own Lossless Scaling installation. It only works with the Vulkan renderer. Requires restart."))
             }
 
             Section(settings.localized("Upscaling")) {

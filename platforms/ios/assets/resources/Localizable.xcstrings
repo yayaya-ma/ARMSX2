@@ -1299,6 +1299,17 @@
         }
       }
     },
+    "Frame generation inserts interpolated frames using the shaders in Lossless.dll from your own Lossless Scaling installation. It only works with the Vulkan renderer. Requires restart." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フレーム生成は、あなたのLossless Scalingに含まれるLossless.dllのシェーダーを使って補間フレームを挿入します。Vulkanレンダラーでのみ動作します。再起動が必要です。"
+          }
+        }
+      }
+    },
     "Freeze" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1944,6 +1955,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加载中"
+          }
+        }
+      }
+    },
+    "Lossless.dll not imported" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lossless.dllが取り込まれていません"
           }
         }
       }
@@ -11979,6 +12001,17 @@
         }
       }
     },
+    "Enable Frame Generation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フレーム生成を有効化"
+          }
+        }
+      }
+    },
     "Enable PNACH Cheats" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12906,6 +12939,28 @@
         }
       }
     },
+    "Fixed (Multiplier)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固定（倍率どおり）"
+          }
+        }
+      }
+    },
+    "Flow Scale" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フロースケール"
+          }
+        }
+      }
+    },
     "Format" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12972,6 +13027,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "FPS 目标"
+          }
+        }
+      }
+    },
+    "Frame Generation (LSFG)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フレーム生成 (LSFG)"
           }
         }
       }
@@ -15426,6 +15492,17 @@
     },
     "Import loose PNG/JPG/WebP button images, a full portrait/landscape controller image, or a zipped skin pack. Button files can be named cross, circle, square, triangle, up, down, left, right, L1, R1, L2, R2, start, select, analog_base, or analog_stick." : {
 
+    },
+    "Import Lossless.dll" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lossless.dllを取り込む"
+          }
+        }
+      }
     },
     "Import PNACH / 60 FPS Patch" : {
       "extractionState" : "manual",
@@ -18180,6 +18257,17 @@
     },
     "More for %@" : {
       "extractionState" : "manual"
+    },
+    "Multiplier" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "倍率"
+          }
+        }
+      }
     },
     "Multitap" : {
       "extractionState" : "manual",
@@ -21068,6 +21156,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要正在运行的游戏才能修改单独游戏设置。"
+          }
+        }
+      }
+    },
+    "Performance Mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "パフォーマンスモード"
           }
         }
       }
@@ -28626,6 +28725,17 @@
         }
       }
     },
+    "Target Frame Rate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目標フレームレート"
+          }
+        }
+      }
+    },
     "Test Controller Rumble" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -31305,6 +31415,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "使用默认硬盘镜像"
+          }
+        }
+      }
+    },
+    "Use FP16 Shaders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FP16シェーダーを使う"
           }
         }
       }
