@@ -449,6 +449,17 @@ namespace GSLsfg
 		u32 s_diag_acquire_fail = 0; // wanted some, first swap-chain acquire failed
 		int s_diag_last_acquire = 0; // VkResult of that acquire
 		u32 s_diag_presented = 0;    // generated frames actually presented
+		u64 s_diag_slotwait_ns = 0;  // GS thread: waiting for this frame's slot fence
+		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
+		u64 s_diag_enqwait_ns = 0;   // GS thread: presenter queue backpressure
+		std::atomic<u64> s_diag_pres_ns{0}; // presenter thread: inside vkQueuePresentKHR
+
+		u64 DiagNowNs()
+		{
+			return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch())
+				.count());
+		}
 
 		/// Book frames as they reach the presentation engine and republish the rate once a
 		/// second. Called on the declined paths too, with nothing generated: a real frame still
@@ -485,8 +496,14 @@ namespace GSLsfg
 								"(last=%d) presented=%u.",
 					s_diag_frames, s_diag_no_content, s_diag_other, s_diag_pacer_zero, s_diag_no_available,
 					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented);
+				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
+					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
+					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
+					static_cast<unsigned long long>(s_diag_enqwait_ns / 1000000),
+					static_cast<unsigned long long>(s_diag_pres_ns.exchange(0, std::memory_order_relaxed) / 1000000));
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
+				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
 			}
 			s_fps_window_start = now;
 			s_fps_real = 0;
@@ -1152,7 +1169,9 @@ namespace GSLsfg
 			}
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
+			const u64 pres_start = DiagNowNs();
 			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
+			s_diag_pres_ns.fetch_add(DiagNowNs() - pres_start, std::memory_order_relaxed);
 			{
 				std::lock_guard lock(s_presenter_mutex);
 				s_presenter_busy = false;
@@ -1192,7 +1211,9 @@ namespace GSLsfg
 	bool EnqueuePresent(const PresentJob& job)
 	{
 		std::unique_lock lock(s_presenter_mutex);
+		const u64 enqwait_start = DiagNowNs();
 		s_presenter_drained_cv.wait(lock, [] { return s_presenter_stop || s_presenter_queue.size() < 8; });
+		s_diag_enqwait_ns += DiagNowNs() - enqwait_start;
 		if (s_presenter_stop)
 			return false;
 		s_presenter_queue.push_back(job);
@@ -1282,7 +1303,10 @@ namespace GSLsfg
 			// Bounded rather than UINT64_MAX: a lost surface must not wedge the GS thread. If it
 			// does expire, decline the frame — the caller still presents normally.
 			static constexpr u64 kSlotTimeoutNs = 200ull * 1000 * 1000;
-			if (vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs) != VK_SUCCESS)
+			const u64 slotwait_start = DiagNowNs();
+			const VkResult slot_wait = vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs);
+			s_diag_slotwait_ns += DiagNowNs() - slotwait_start;
+			if (slot_wait != VK_SUCCESS)
 			{
 				s_diag_other++;
 				DrainPresenter();
@@ -1387,6 +1411,7 @@ namespace GSLsfg
 		//    every acquire semaphore at once.
 		u32 acquired_index[VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		size_t acquired = 0;
+		const u64 genloop_start = DiagNowNs();
 		for (size_t i = 0; i < generations && i < acquire_budget && i < VideoCore::FrameGen::MAX_GENERATIONS; i++)
 		{
 			// ★ Bounded, but NOT zero. A zero timeout looks right — an interpolated frame is a
@@ -1485,6 +1510,7 @@ namespace GSLsfg
 
 			acquired_index[acquired++] = image_index;
 		}
+		s_diag_genloop_ns += DiagNowNs() - genloop_start;
 
 		// Only the finished-screen path borrowed the real image.
 		if (!game_res)
