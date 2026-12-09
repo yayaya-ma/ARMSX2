@@ -1,0 +1,135 @@
+diff --git a/tmp/GSLsfg.waitdiag.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 80047a1..7ae00cf 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.waitdiag.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -288,6 +288,7 @@ namespace GSLsfg
+ 	bool IsActive() { return false; }
+ 	u32 GetMultiplier() { return 1; }
+ 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
++	void DiagNoteCallerTimes(double, double, double, double) {}
+ 	void CaptureGameFrame(VkCommandBuffer, const GameFrame*) {}
+ } // namespace GSLsfg
+ 
+@@ -453,6 +454,12 @@ namespace GSLsfg
+ 		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
+ 		u64 s_diag_enqwait_ns = 0;   // GS thread: presenter queue backpressure
+ 		std::atomic<u64> s_diag_pres_ns{0}; // presenter thread: inside vkQueuePresentKHR
++		u64 s_prev_acq_count = 0;    // VKSwapChain acquire stats at the previous window
++		double s_prev_acq_total_ms = 0.0;
++		std::atomic<u64> s_diag_submit_ns{0}; // caller: vkQueueSubmit of the render work
++		std::atomic<u64> s_diag_pwg_ns{0};    // caller: PresentWithGeneration as a whole
++		std::atomic<u64> s_diag_cacq_ns{0};   // caller: the pre-acquire after the present
++		std::atomic<u64> s_diag_fence_ns{0};  // caller: command-buffer fence waits
+ 
+ 		u64 DiagNowNs()
+ 		{
+@@ -501,6 +508,20 @@ namespace GSLsfg
+ 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
+ 					static_cast<unsigned long long>(s_diag_enqwait_ns / 1000000),
+ 					static_cast<unsigned long long>(s_diag_pres_ns.exchange(0, std::memory_order_relaxed) / 1000000));
++				const VKSwapChain::PresentStats ps = VKSwapChain::GetPresentStats();
++				const u64 acq_n = ps.acquire_count - s_prev_acq_count;
++				const double acq_ms = ps.acquire_total_ms - s_prev_acq_total_ms;
++				Console.WriteLn("LSFG acquire: avg=%.2fms n=%llu total=%llums.",
++					acq_n ? acq_ms / static_cast<double>(acq_n) : 0.0,
++					static_cast<unsigned long long>(acq_n),
++					static_cast<unsigned long long>(acq_ms));
++				s_prev_acq_count = ps.acquire_count;
++				s_prev_acq_total_ms = ps.acquire_total_ms;
++				Console.WriteLn("LSFG caller: submit=%llums pwg=%llums acq=%llums fence=%llums.",
++					static_cast<unsigned long long>(s_diag_submit_ns.exchange(0, std::memory_order_relaxed) / 1000000),
++					static_cast<unsigned long long>(s_diag_pwg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
++					static_cast<unsigned long long>(s_diag_cacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
++					static_cast<unsigned long long>(s_diag_fence_ns.exchange(0, std::memory_order_relaxed) / 1000000));
+ 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
+ 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
+ 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
+@@ -962,6 +983,11 @@ namespace GSLsfg
+ 		if (!swap_chain || !g_gs_device || !IsAvailable())
+ 			return false;
+ 
++		// Time the caller's vkAcquireNextImageKHR too (VKSwapChain's present
++		// statistics): the LSFG-side waits measured near zero, so the frame
++		// loop's remaining unmeasured block is the real image's acquire.
++		VKSwapChain::SetPresentStatsEnabled(true);
++
+ 		GSDeviceVK* dev = GSDeviceVK::GetInstance();
+ 		if (!dev)
+ 			return false;
+@@ -1245,6 +1271,14 @@ namespace GSLsfg
+ 			s_presenter_thread.join();
+ 	}
+ 
++	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
++	{
++		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
++		s_diag_pwg_ns.fetch_add(static_cast<u64>(pwg_ms * 1e6), std::memory_order_relaxed);
++		s_diag_cacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
++		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
++	}
++
+ 	bool PresentWithGeneration(
+ 		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
+ 	{
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+index ea88598..74a19c9 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+@@ -143,6 +143,12 @@ namespace GSLsfg
+ 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
+ 		bool frame_has_new_content);
+ 
++	/// Accumulates caller-side frame timings (milliseconds per call) into the
++	/// LSFG diag window: the render submit, PresentWithGeneration as a whole,
++	/// the swap chain acquire that follows it, and command-buffer fence
++	/// waits. Reported by the "LSFG caller:" diag line.
++	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
++
+ 	/// The game's own frame, before it was scaled to the screen, and how the present drew it.
+ 	struct GameFrame
+ 	{
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index de8c0cc..10342fe 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -2092,7 +2092,10 @@ void GSDeviceVK::ReportDeviceFault()
+ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
+ {
+ 	// Wait for this command buffer to be completed.
++	const Common::Timer::Value t_fence_start = Common::Timer::GetCurrentValue();
+ 	const VkResult res = vkWaitForFences(m_device, 1, &m_frame_resources[index].fence, VK_TRUE, UINT64_MAX);
++	GSLsfg::DiagNoteCallerTimes(0.0, 0.0, 0.0,
++		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_fence_start));
+ 	if (res != VK_SUCCESS)
+ 	{
+ 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
+@@ -2246,7 +2249,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
+ 	// on the write-combined road -- each of these calls returns on a compare.
+ 	FlushStreamRingWrites();
+ 
++	const Common::Timer::Value t_submit_start = Common::Timer::GetCurrentValue();
+ 	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
++	const double submit_ms =
++		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_submit_start);
+ 	if (res != VK_SUCCESS)
+ 	{
+ 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
+@@ -2270,11 +2276,18 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
+ 		// semaphore for its own copy, then presents the interpolated frames and the real one in
+ 		// order. It returns false without consuming anything if it cannot run this frame, which
+ 		// is the ordinary path on every build and device without it.
++		const Common::Timer::Value t_pwg_start = Common::Timer::GetCurrentValue();
+ 		if (GSLsfg::IsActive() &&
+ 			GSLsfg::PresentWithGeneration(m_present_queue, present_swap_chain,
+ 				present_swap_chain->GetRenderingFinishedSemaphore(), has_new_frame))
+ 		{
++			const double pwg_ms =
++				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_pwg_start);
++			const Common::Timer::Value t_acq_start = Common::Timer::GetCurrentValue();
+ 			present_swap_chain->AcquireNextImage();
++			const double acq_ms =
++				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
++			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
+ 			return;
+ 		}
+ 
