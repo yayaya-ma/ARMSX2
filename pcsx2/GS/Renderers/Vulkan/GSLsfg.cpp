@@ -1167,10 +1167,14 @@ namespace GSLsfg
 		// be outstanding, so in steady state this never waits.
 		{
 			std::unique_lock lock(s_capture_mutex);
-			// Bounded: a generation job that never resolves must degrade to a
-			// possibly-stale capture for one frame, never a wedged GS thread.
-			s_capture_cv.wait_for(lock, std::chrono::milliseconds(250),
-				[] { return s_capture_issued <= s_capture_consumed + 1; });
+			// Bounded, and on timeout the capture is SKIPPED: overwriting an
+			// image a generation job may still read (its barriers assume the
+			// layout the job left it in) is undefined, while a skipped capture
+			// only costs this frame its game-path generation. A wedged GS
+			// thread is not an acceptable third option.
+			if (!s_capture_cv.wait_for(lock, std::chrono::milliseconds(250),
+					[] { return s_capture_issued <= s_capture_consumed + 1; }))
+				return;
 		}
 		GenImage& capture = s_captures[s_capture_write];
 
@@ -1231,6 +1235,11 @@ namespace GSLsfg
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		VkSemaphore wait_sem = VK_NULL_HANDLE;
 		u32 image_index = 0;
+		/// The generation job this present belongs to, and whether it is
+		/// that job's last present (the real frame). The presenter publishes
+		/// the seq once issued (see s_last_present_issued_seq).
+		u64 job_seq = 0;
+		bool job_last = false;
 	};
 
 	std::thread s_presenter_thread;
@@ -1241,6 +1250,25 @@ namespace GSLsfg
 	bool s_presenter_stop = false;
 	bool s_presenter_busy = false;
 	VkQueue s_presenter_queue_handle = VK_NULL_HANDLE;
+
+	/// Seq of the most recent generation job whose presents have ALL been
+	/// issued by the presenter. A slot's done semaphores may not be signalled
+	/// again until the presents that wait on them have been issued — the
+	/// bounded queue's backpressure does NOT guarantee that on its own,
+	/// because a job's submit (which signals) precedes its enqueues. The
+	/// generation worker waits on this before reusing a slot (see
+	/// WaitPresentIssued in the generation section).
+	std::atomic<u64> s_last_present_issued_seq{0};
+	std::mutex s_issue_mutex;
+	std::condition_variable s_issue_cv;
+
+	void NotePresentIssued(u64 seq)
+	{
+		if (seq == 0)
+			return;
+		s_last_present_issued_seq.store(seq, std::memory_order_release);
+		s_issue_cv.notify_all();
+	}
 
 	void PresenterLoop()
 	{
@@ -1274,6 +1302,8 @@ namespace GSLsfg
 			if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 				Console.Warning("LSFG presenter: vkQueuePresentKHR failed (%d); frame dropped.",
 					static_cast<int>(res));
+			if (job.job_last)
+				NotePresentIssued(job.job_seq);
 		}
 	}
 
@@ -1360,6 +1390,9 @@ namespace GSLsfg
 		u32 real_index = 0;
 		VkImage real_image = VK_NULL_HANDLE;
 		u32 slot_index = 0;
+		u64 seq = 0;
+		u64 prev_slot_seq = 0; ///< previous job that used this slot (0 = none)
+		bool consumes_capture = false; ///< this frame's capture feeds this job
 		u64 frame_index = 0;
 		bool game_res = false;
 		size_t wanted = 0;
@@ -1379,14 +1412,19 @@ namespace GSLsfg
 	void PresentRealFrameFallback(const GenJob& job)
 	{
 		s_diag_other++;
-		if (!EnqueuePresent({job.swap_chain->GetSwapChain(), job.render_finished, job.real_index}))
+		if (!EnqueuePresent({job.swap_chain->GetSwapChain(), job.render_finished, job.real_index, job.seq, true}))
 		{
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&job.render_finished, 1, job.swap_chain->GetSwapChainPtr(), &job.real_index, nullptr};
 			vkQueuePresentKHR(job.present_queue, &present);
+			NotePresentIssued(job.seq);
 		}
 		NoteFramesDisplayed(1, 0);
 	}
+
+	/// Waits until the presenter has issued every present of the job with
+	/// the given seq. Defined with the generation worker further down.
+	void WaitPresentIssued(u64 seq);
 
 	/// The body of the old in-line PresentWithGeneration, run on the
 	/// generation worker: record the chain work, acquire and generate,
@@ -1622,6 +1660,16 @@ namespace GSLsfg
 			return;
 		}
 
+		// Do not signal this slot's done semaphores again until the presents
+		// that wait on their previous signals have at least been ISSUED.
+		// (The slot fence waited on the GS thread proves the previous submit
+		// finished on the GPU; it says nothing about the presenter thread,
+		// which may not have consumed the signals yet. Re-signalling a
+		// binary semaphore whose wait has not been submitted is undefined —
+		// and the observed failure mode on MoltenVK is a lost device a few
+		// seconds into full-rate generation.)
+		WaitPresentIssued(job.prev_slot_seq);
+
 		// 3. ONE submit. It waits on the caller's render-finished semaphore plus every acquire,
 		//    and signals one semaphore per present that follows — see the note by s_cmd_pool for
 		//    why this is not a submit per frame.
@@ -1671,7 +1719,7 @@ namespace GSLsfg
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
-			if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]}))
+			if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i], job.seq, false}))
 			{
 				// The presenter is stopping (shutdown on this same thread makes
 				// this unreachable in practice): present directly, waiting on
@@ -1690,11 +1738,12 @@ namespace GSLsfg
 		s_diag_presented += presented_generated;
 
 		// 5. The real frame goes out last, after whatever generated frames made it.
-		if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[acquired], real_index}))
+		if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[acquired], real_index, job.seq, true}))
 		{
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&slot.done_sems[acquired], 1, swap_chain->GetSwapChainPtr(), &real_index, nullptr};
 			vkQueuePresentKHR(present_queue, &present);
+			NotePresentIssued(job.seq);
 		}
 		NoteFramesDisplayed(1, presented_generated);
 	}
@@ -1714,6 +1763,17 @@ namespace GSLsfg
 	std::deque<GenJob> s_gen_queue;
 	std::thread s_gen_thread;
 	bool s_gen_stop = false;
+	u64 s_next_job_seq = 1; ///< 0 is "no job"
+	u64 s_prev_job_for_slot[16] = {}; ///< last job seq per slot (GS thread)
+
+	void WaitPresentIssued(u64 seq)
+	{
+		if (seq == 0)
+			return;
+		std::unique_lock lock(s_issue_mutex);
+		while (s_last_present_issued_seq.load(std::memory_order_acquire) < seq && !s_gen_stop)
+			s_issue_cv.wait_for(lock, std::chrono::milliseconds(50));
+	}
 
 	void GenWorkerLoop()
 	{
@@ -1729,7 +1789,8 @@ namespace GSLsfg
 				s_gen_queue.pop_front();
 			}
 			RunGenerationJob(job);
-			NoteCaptureConsumed();
+			if (job.consumes_capture)
+				NoteCaptureConsumed();
 		}
 	}
 
@@ -1768,7 +1829,8 @@ namespace GSLsfg
 		{
 			// No worker: run the job here, exactly as the pre-split code did.
 			RunGenerationJob(job);
-			NoteCaptureConsumed();
+			if (job.consumes_capture)
+				NoteCaptureConsumed();
 			return;
 		}
 		{
@@ -1878,6 +1940,11 @@ namespace GSLsfg
 		// data here, but the recording, the generation loop and the submit
 		// (~8ms measured) leave the GS thread's path entirely.
 		GenJob job;
+		job.seq = s_next_job_seq++;
+		job.prev_slot_seq = slot_index < 16 ? s_prev_job_for_slot[slot_index] : 0;
+		if (slot_index < 16)
+			s_prev_job_for_slot[slot_index] = job.seq;
+		job.consumes_capture = captured;
 		job.present_queue = present_queue;
 		job.swap_chain = swap_chain;
 		job.render_finished = render_finished;
