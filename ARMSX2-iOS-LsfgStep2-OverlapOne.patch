@@ -1,0 +1,149 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -934,6 +934,7 @@
+ 	// before the frame-generation state is torn down.
+ 	void StopPresenter();
+ 	void StopStepWorker();
++	void WaitForStepJob();
+ 
+ 	bool IsActive() { return s_active; }
+ 
+@@ -1103,6 +1104,16 @@
+ 		s_captured = false;
+ 		if (!frame || !frame->image || !s_active || !s_capture.image || s_extent.width == 0 || s_extent.height == 0)
+ 			return;
++
++		// Step 2: do not record this overwrite until the previous
++		// generation job is done reading s_capture. Both submits land on
++		// the same queue, so submission order is what orders that read
++		// before this write (see the barrier note below). Today the GS
++		// thread already waited inside PresentWithGeneration, so this
++		// returns at once; it becomes load-bearing when posting stops
++		// waiting.
++		WaitForStepJob();
++
+ 		const s32 game_w = frame->src[2] - frame->src[0];
+ 		const s32 game_h = frame->src[3] - frame->src[1];
+ 		if (game_w <= 0 || game_h <= 0)
+@@ -1289,7 +1300,9 @@
+ 	std::mutex s_step_mutex;
+ 	std::condition_variable s_step_cv;
+ 	std::function<bool()> s_step_task;
+-	bool s_step_done = false;
++	// True when no job is outstanding — including before the first job was
++	// ever posted — so WaitForStepJob (below) is a no-op until a job exists.
++	bool s_step_done = true;
+ 	bool s_step_result = false;
+ 	bool s_step_stop = false;
+ 
+@@ -1345,6 +1358,20 @@
+ 		s_step_thread.join();
+ 	}
+ 
++	// Step 2: the GS thread waits for the outstanding step job before
++	// overwriting state the job reads (CaptureGameFrame). In the current
++	// synchronous design PresentWithGeneration already waited before it
++	// returned, so this is always immediate; it is the seam the later
++	// asynchronous step needs, landed here while it is still a no-op.
++	// Bounded like the old decoupled patch's capture gate: a worker that
++	// never resolves must degrade to a possibly-stale capture for one
++	// frame, never a wedged GS thread.
++	void WaitForStepJob()
++	{
++		std::unique_lock lock(s_step_mutex);
++		s_step_cv.wait_for(lock, std::chrono::milliseconds(250), [] { return s_step_done; });
++	}
++
+ 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
+ 	{
+ 		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
+@@ -1353,8 +1380,8 @@
+ 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
+ 	}
+ 
+-	bool PresentWithGenerationImpl(
+-		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
++	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
++		bool frame_has_new_content, u32 real_index, VkImage real_image)
+ 	{
+ 		// Consumed on every call, generating or not, so a copy from a declined frame is never read
+ 		// as a later frame's.
+@@ -1363,6 +1390,16 @@
+ 		if (!s_active || !swap_chain || !s_frame_gen)
+ 			return false;
+ 
++		// Step 2: the swap chain's acquire cache is cleared here, at job
++		// entry, instead of after the real frame is enqueued (step 5). The
++		// only reader of the cache is the GS thread's AcquireNextImage,
++		// which cannot run until this job returns in the current synchronous
++		// design, so the move is unobservable today — and it is the seam the
++		// later asynchronous step needs, so that the caller's pre-acquire of
++		// the next real image does a fresh acquire (new image, rotated
++		// semaphore slot) instead of reusing this frame's cached result.
++		swap_chain->ResetImageAcquireResult();
++
+ 		// Nothing new to interpolate between. Pause menus, boot screens before the GS has any
+ 		// output, and the blank frames a fade produces all land here — inventing motion across
+ 		// them is wrong AND costs a full generation pass per frame to do it.
+@@ -1386,7 +1423,11 @@
+ 			return false;
+ 		}
+ 
+-		const u32 real_index = swap_chain->GetCurrentImageIndex();
++		// Step 2: real_index / real_image arrive snapshotted from the GS
++		// thread at post time (see PresentWithGeneration below). The worker
++		// must not read them back from the swap chain: once posting stops
++		// waiting, the GS thread's next acquire may already have moved
++		// m_current_image on by the time this job runs.
+ 		if (s_gen_images.empty())
+ 		{
+ 			s_diag_other++;
+@@ -1394,7 +1435,6 @@
+ 			NoteFramesDisplayed(1, 0);
+ 			return false;
+ 		}
+-		const VkImage real_image = swap_chain->GetImage(real_index);
+ 
+ 		// 1. Record the chain work for this frame, then ask how many frames to interpolate.
+ 		//    WantedGenerations drives the PACER, which is the whole reason a game bouncing
+@@ -1709,7 +1749,7 @@
+ 		s_diag_presented += presented_generated;
+ 
+ 		// 5. The real frame goes out last, after whatever generated frames made it.
+-		swap_chain->ResetImageAcquireResult();
++		// (Step 2: ResetImageAcquireResult moved to job entry; see above.)
+ 		if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[acquired], real_index}))
+ 		{
+ 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+@@ -1728,13 +1768,27 @@
+ 		// submits, acquires, presents via the presenter thread — happens in
+ 		// exactly the same order as the in-line build; only the executing
+ 		// thread differs.
++		// Step 2: snapshot the frame's swap chain image here, on the GS
++		// thread, before posting. The GS thread has submitted this frame
++		// into the current image and has not acquired the next one yet, so
++		// this is the frame's image by construction; the worker must not
++		// re-read it later (see PresentWithGenerationImpl). The values are
++		// identical to what the impl used to read, so this changes nothing
++		// today.
++		const u32 real_index = swap_chain ? swap_chain->GetCurrentImageIndex() : 0;
++		const VkImage real_image = swap_chain ? swap_chain->GetImage(real_index) : VK_NULL_HANDLE;
+ 		if (!EnsureStepWorker())
+-			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content);
++		{
++			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
++				real_index, real_image);
++		}
+ 		{
+ 			std::lock_guard lock(s_step_mutex);
+ 			s_step_done = false;
+-			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content] {
+-				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content);
++			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
++				real_image] {
++				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
++					real_index, real_image);
+ 			};
+ 		}
+ 		s_step_cv.notify_all();
