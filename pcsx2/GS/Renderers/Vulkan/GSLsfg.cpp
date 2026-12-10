@@ -1825,7 +1825,17 @@ namespace GSLsfg
 
 	void EnqueueGenerationJob(const GenJob& job)
 	{
-		if (!EnsureGenWorker())
+		// BISECT (2026-12-10): the generation worker is DISABLED and every job
+		// runs in line on the GS thread, exactly as in the last known-stable
+		// build — but with Fix1 (pacer on the GS thread), Fix2 (double-buffered
+		// capture) and Fix3 (present-issuance gating) all still active. The
+		// decoupled builds lost the GPU device a few seconds into full-rate
+		// generation; this build separates "the fixes" from "the worker
+		// threading" as the cause. If this is stable, the fault is in running
+		// the chain on a second thread and the decoupling gets reworked; if
+		// it still loses the device, one of the fixes is at fault.
+		static constexpr bool kForceInlineGeneration = true;
+		if (kForceInlineGeneration || !EnsureGenWorker())
 		{
 			// No worker: run the job here, exactly as the pre-split code did.
 			RunGenerationJob(job);
