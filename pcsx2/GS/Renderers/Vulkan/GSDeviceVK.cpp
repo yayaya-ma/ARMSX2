@@ -2250,7 +2250,14 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	FlushStreamRingWrites();
 
 	const Common::Timer::Value t_submit_start = Common::Timer::GetCurrentValue();
-	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	{
+		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
+		// submit is serialised against the frame-generation step worker's submit
+		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Today the GS thread
+		// waits for that job before it can submit again, so the lock is uncontended.
+		std::lock_guard lock(GSLsfg::GetGraphicsQueueSubmitMutex());
+		res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	}
 	const double submit_ms =
 		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_submit_start);
 	if (res != VK_SUCCESS)
@@ -3114,6 +3121,14 @@ void GSDeviceVK::SubmitSpinCommand(u32 index, u32 cycles)
 		submit_info.pWaitSemaphores = &resources.semaphore;
 		submit_info.pWaitDstStageMask = sema_waits;
 	}
+	// Step 3a (LSFG): deliberately NOT under the graphics-queue submit mutex. This submit
+	// runs on the GS thread only, in program order right after SubmitCommandBuffer's own
+	// submit above, so it is already serialised against it; the step worker never submits
+	// to the spin queue. Note the selector prefers a distinct queue for spinning (an async
+	// compute family, else queue index 1 in the graphics family) and only aliases the
+	// graphics queue itself when the family has a single queue (m_spin_queue_is_graphics_queue):
+	// if that aliasing holds on a device, the asynchronous step must bring this submit
+	// under the mutex too, or confirm spinning does not run on that path.
 	vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
 	resources.in_progress = true;
 	resources.cycles = cycles;

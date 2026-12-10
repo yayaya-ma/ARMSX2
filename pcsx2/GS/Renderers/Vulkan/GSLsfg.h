@@ -6,6 +6,7 @@
 #include "GS/Renderers/Vulkan/VKLoader.h"
 #include "common/Pcsx2Defs.h"
 
+#include <mutex>
 #include <string>
 
 class VKSwapChain;
@@ -148,6 +149,17 @@ namespace GSLsfg
 	/// the swap chain acquire that follows it, and command-buffer fence
 	/// waits. Reported by the "LSFG caller:" diag line.
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
+
+	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
+	/// (GSDeviceVK::SubmitCommandBuffer) and the frame-generation step worker
+	/// (PresentWithGenerationImpl). Vulkan requires external synchronisation for queue
+	/// access; in the current synchronous design the two submits can never overlap, so the
+	/// lock is uncontended — it is the plumbing the later asynchronous step needs, landed
+	/// while it is still a no-op. The spin submit (GSDeviceVK::SubmitSpinCommand) is
+	/// deliberately not covered: it runs on the GS thread only, in program order after the
+	/// GS thread's own submit. Never held across the step wait, so it cannot deadlock
+	/// against the step mutex. A stub exists for builds without LSFG.
+	std::mutex& GetGraphicsQueueSubmitMutex();
 
 	/// The game's own frame, before it was scaled to the screen, and how the present drew it.
 	struct GameFrame

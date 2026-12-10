@@ -290,6 +290,11 @@ namespace GSLsfg
 	u32 GetMultiplier() { return 1; }
 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
 	void DiagNoteCallerTimes(double, double, double, double) {}
+	std::mutex& GetGraphicsQueueSubmitMutex()
+	{
+		static std::mutex mutex;
+		return mutex;
+	}
 	void CaptureGameFrame(VkCommandBuffer, const GameFrame*) {}
 } // namespace GSLsfg
 
@@ -365,6 +370,18 @@ namespace GSLsfg
 		/// serialisation that made reuse safe. So the synchronisation has to be explicit now:
 		/// one slot per swap chain image, each with its own fence, and a slot is not touched
 		/// until its fence says the GPU is finished with it.
+		/// One ImGui draw of this frame's overlay, prepared once (PrepareOverlay) and recorded onto
+		/// each generated frame (DrawOverlay).
+		struct OverlayDraw
+		{
+			VkRect2D scissor;
+			VkImageView view; ///< pushed, when the device pushes descriptors
+			VkImageLayout layout;
+			VkDescriptorSet set; ///< bound, when it doesn't
+			u32 index_count;
+			u32 first_index;
+			s32 vertex_offset;
+		};
 		struct FrameSlot
 		{
 			VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -390,25 +407,17 @@ namespace GSLsfg
 			VkDeviceSize overlay_index_bytes = 0;
 			/// Descriptor sets for the overlay's textures, when the device does not push them.
 			VkDescriptorPool overlay_pool = VK_NULL_HANDLE;
+			/// This frame's ImGui overlay draws, prepared once on the GS thread (PrepareOverlay)
+			/// and recorded onto each generated frame (DrawOverlay). Per slot (step 3a): the
+			/// worker reads only this slot's draws, never ImGui state the GS thread is drawing
+			/// into, and a slot's draws are only rewritten once its fence has signalled.
+			std::vector<OverlayDraw> overlay_draws;
 		};
 		std::vector<FrameSlot> s_slots;
 		VkCommandPool s_cmd_pool = VK_NULL_HANDLE;
 		/// The GS's non-clearing render pass for swap chain images, which its ImGui pipeline and the
 		/// images' framebuffers were made with. Used to draw the overlay onto generated frames. The GS owns it.
 		VkRenderPass s_overlay_pass = VK_NULL_HANDLE;
-		/// One ImGui draw of this frame's overlay, prepared once (PrepareOverlay) and recorded onto
-		/// each generated frame (DrawOverlay).
-		struct OverlayDraw
-		{
-			VkRect2D scissor;
-			VkImageView view; ///< pushed, when the device pushes descriptors
-			VkImageLayout layout;
-			VkDescriptorSet set; ///< bound, when it doesn't
-			u32 index_count;
-			u32 first_index;
-			s32 vertex_offset;
-		};
-		std::vector<OverlayDraw> s_overlay_draws;
 		/// Descriptor sets per slot for the overlay's textures, one per texture change between draws.
 		/// The OSD is one font texture; running out only makes that frame use the finished screen.
 		constexpr u32 kOverlaySets = 256;
@@ -583,7 +592,7 @@ namespace GSLsfg
 		/// finished screen, where the GS drew the overlay itself.
 		bool PrepareOverlay(FrameSlot& slot)
 		{
-			s_overlay_draws.clear();
+			slot.overlay_draws.clear();
 			if (!ImGui::GetCurrentContext())
 				return true;
 			const ImDrawData* const data = ImGui::GetDrawData();
@@ -645,7 +654,7 @@ namespace GSLsfg
 									nullptr, slot.overlay_pool, 1, &ds_layout};
 								if (vkAllocateDescriptorSets(s_vk_device, &ai, &set) != VK_SUCCESS)
 								{
-									s_overlay_draws.clear();
+									slot.overlay_draws.clear();
 									return false;
 								}
 								const VkDescriptorImageInfo info = {dev->GetLinearSampler(), view, layout};
@@ -659,7 +668,7 @@ namespace GSLsfg
 						continue;
 
 					const GSVector4i scissor = GSVector4i(clip).max_i32(GSVector4i::zero());
-					OverlayDraw& draw = s_overlay_draws.emplace_back();
+					OverlayDraw& draw = slot.overlay_draws.emplace_back();
 					draw.scissor = {{scissor.left, scissor.top},
 						{static_cast<u32>(scissor.width()), static_cast<u32>(scissor.height())}};
 					draw.view = view;
@@ -709,7 +718,7 @@ namespace GSLsfg
 
 			const bool push = dev->UsesPushDescriptors();
 			VkImageView bound = VK_NULL_HANDLE;
-			for (const OverlayDraw& draw : s_overlay_draws)
+			for (const OverlayDraw& draw : slot.overlay_draws)
 			{
 				vkCmdSetScissor(cmd, 0, 1, &draw.scissor);
 				if (draw.view != bound)
@@ -768,7 +777,6 @@ namespace GSLsfg
 			}
 			s_slots.clear();
 			s_overlay_pass = VK_NULL_HANDLE;
-			s_overlay_draws.clear();
 
 			if (s_query_pool != VK_NULL_HANDLE)
 			{
@@ -1298,6 +1306,15 @@ namespace GSLsfg
 	// pipelining one piece at a time.
 	std::thread s_step_thread;
 	std::mutex s_step_mutex;
+	// Step 3a: serialises vkQueueSubmit on the graphics queue between the GS thread
+	// (GSDeviceVK::SubmitCommandBuffer) and this step worker (the generation submit in
+	// PresentWithGenerationImpl). Vulkan requires external synchronisation for queue access;
+	// today the GS thread waits for the job before it can submit again, so the two submits
+	// can never overlap and this lock is uncontended — it is the plumbing the later
+	// asynchronous step needs, landed while it is still a no-op. Never held across the
+	// step wait (the GS thread locks it only around its own submit, the worker only around
+	// its own), so it cannot deadlock against s_step_mutex.
+	std::mutex s_graphics_queue_submit_mutex;
 	std::condition_variable s_step_cv;
 	std::function<bool()> s_step_task;
 	// True when no job is outstanding — including before the first job was
@@ -1380,8 +1397,11 @@ namespace GSLsfg
 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
 	}
 
+	// Step 3a: the graphics-queue submit mutex, shared with GSDeviceVK (see GSLsfg.h).
+	std::mutex& GetGraphicsQueueSubmitMutex() { return s_graphics_queue_submit_mutex; }
+
 	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
-		bool frame_has_new_content, u32 real_index, VkImage real_image)
+		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok)
 	{
 		// Consumed on every call, generating or not, so a copy from a declined frame is never read
 		// as a later frame's.
@@ -1444,7 +1464,10 @@ namespace GSLsfg
 		// anything in it. Without this, the reset below hits a command buffer that may still be
 		// executing and the submit below resubmits one that is still pending — both undefined,
 		// and both were reliably fatal on the first frame that recorded a real dispatch chain.
-		const u32 slot_index = static_cast<u32>(s_frame_index % s_slots.size());
+		// Step 3a: slot_index arrives from the GS thread at post time (see
+		// PresentWithGeneration below), which is the same arithmetic the impl used to do
+		// itself — the GS thread is the only poster and it waits for each job, so the
+		// value cannot have moved. The slot's overlay was already prepared there too.
 		FrameSlot& slot = s_slots[slot_index];
 		if (slot.submitted)
 		{
@@ -1475,7 +1498,11 @@ namespace GSLsfg
 			slot.timed = false;
 		}
 
-		const bool game_res = captured && PrepareOverlay(slot);
+		// Step 3a: PrepareOverlay no longer runs here — the GS thread already read the ImGui
+		// draw data into this slot's overlay_draws before posting (see PresentWithGeneration).
+		// overlay_ok is false when there was nothing to prepare for, or when preparing was
+		// skipped, and then generation works on the finished screen as before.
+		const bool game_res = captured && overlay_ok;
 
 		const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
 			VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -1638,7 +1665,7 @@ namespace GSLsfg
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 			}
 
-			const VkFramebuffer overlay_fb = (game_res && !s_overlay_draws.empty()) ?
+			const VkFramebuffer overlay_fb = (game_res && !slot.overlay_draws.empty()) ?
 												 swap_chain->GetTexture(image_index)->GetFramebuffer(false) :
 												 VK_NULL_HANDLE;
 			if (overlay_fb != VK_NULL_HANDLE)
@@ -1702,7 +1729,16 @@ namespace GSLsfg
 		submit.pSignalSemaphores = slot.done_sems.data();
 
 		// The fence is what lets this slot be reused safely N frames from now.
-		if (vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence) != VK_SUCCESS)
+		// Step 3a: the graphics queue needs external synchronisation, so this submit is
+		// serialised against the GS thread's submit in GSDeviceVK::SubmitCommandBuffer
+		// with the shared mutex (see GetGraphicsQueueSubmitMutex). Today the GS thread is
+		// waiting for this job, so the lock is uncontended.
+		VkResult submit_res;
+		{
+			std::lock_guard lock(s_graphics_queue_submit_mutex);
+			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence);
+		}
+		if (submit_res != VK_SUCCESS)
 		{
 			DrainPresenter();
 			return false;
@@ -1777,18 +1813,46 @@ namespace GSLsfg
 		// today.
 		const u32 real_index = swap_chain ? swap_chain->GetCurrentImageIndex() : 0;
 		const VkImage real_image = swap_chain ? swap_chain->GetImage(real_index) : VK_NULL_HANDLE;
+		// Step 3a: read the ImGui overlay on the GS thread, before posting, into this
+		// frame's slot (see PrepareOverlay). The worker must not read ImGui draw data:
+		// once posting stops waiting, the GS thread draws the next frame's overlay while
+		// the worker is still running. Today the GS thread waits for the job, so this runs
+		// at exactly the moment the worker used to run it, on the same thread the overlay
+		// was drawn on — only the executing thread changes.
+		// The slot is this frame's by the same arithmetic the impl used (s_frame_index
+		// only moves inside the impl, after a successful submit, and the GS thread waits
+		// for each job). PrepareOverlay writes the slot's overlay buffers, which
+		// ReserveOverlayBuffer only allows once the slot's fence has signalled, so wait
+		// for it here first — the same 200ms bound as the slot wait in the impl. If it
+		// has not signalled, leave the buffers alone and take the finished-screen path
+		// for this frame (overlay_ok false), exactly as a failed PrepareOverlay did.
+		// The s_captured peek mirrors the old short-circuit (captured && PrepareOverlay):
+		// with no captured game frame there is no overlay to prepare.
+		u32 slot_index = 0;
+		bool overlay_ok = true;
+		if (s_active && !s_slots.empty())
+		{
+			slot_index = static_cast<u32>(s_frame_index % s_slots.size());
+			FrameSlot& slot = s_slots[slot_index];
+			if (s_captured)
+			{
+				const bool fence_done = !slot.submitted ||
+					vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, 200ull * 1000 * 1000) == VK_SUCCESS;
+				overlay_ok = fence_done && PrepareOverlay(slot);
+			}
+		}
 		if (!EnsureStepWorker())
 		{
 			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
-				real_index, real_image);
+				real_index, real_image, slot_index, overlay_ok);
 		}
 		{
 			std::lock_guard lock(s_step_mutex);
 			s_step_done = false;
 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
-				real_image] {
+				real_image, slot_index, overlay_ok] {
 				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
-					real_index, real_image);
+					real_index, real_image, slot_index, overlay_ok);
 			};
 		}
 		s_step_cv.notify_all();
