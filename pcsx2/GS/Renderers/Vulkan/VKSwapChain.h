@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -45,6 +46,12 @@ public:
 	static bool IsPresentStatsEnabled();
 	static void NoteAcquire(double ms, VkResult res);
 	static void NotePresent(double ms, VkResult res);
+
+	/// Serialises vkAcquireNextImageKHR across threads: the GS thread acquires
+	/// real images through AcquireNextImage while the LSFG generation worker
+	/// acquires generated ones directly. The swap chain is one Vulkan object
+	/// and needs external synchronisation.
+	static std::mutex& AcquireMutex();
 
 	// Creates a vulkan-renderable surface for the specified window handle.
 	static VkSurfaceKHR CreateVulkanSurface(VkInstance instance, VkPhysicalDevice physical_device, WindowInfo* wi);
