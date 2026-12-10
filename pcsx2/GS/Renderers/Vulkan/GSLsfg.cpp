@@ -288,6 +288,7 @@ namespace GSLsfg
 	bool IsActive() { return false; }
 	u32 GetMultiplier() { return 1; }
 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
+	void DiagNoteCallerTimes(double, double, double, double) {}
 	void CaptureGameFrame(VkCommandBuffer, const GameFrame*) {}
 } // namespace GSLsfg
 
@@ -453,6 +454,12 @@ namespace GSLsfg
 		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
 		u64 s_diag_enqwait_ns = 0;   // GS thread: presenter queue backpressure
 		std::atomic<u64> s_diag_pres_ns{0}; // presenter thread: inside vkQueuePresentKHR
+		u64 s_prev_acq_count = 0;    // VKSwapChain acquire stats at the previous window
+		double s_prev_acq_total_ms = 0.0;
+		std::atomic<u64> s_diag_submit_ns{0}; // caller: vkQueueSubmit of the render work
+		std::atomic<u64> s_diag_pwg_ns{0};    // caller: PresentWithGeneration as a whole
+		std::atomic<u64> s_diag_cacq_ns{0};   // caller: the pre-acquire after the present
+		std::atomic<u64> s_diag_fence_ns{0};  // caller: command-buffer fence waits
 
 		u64 DiagNowNs()
 		{
@@ -501,6 +508,20 @@ namespace GSLsfg
 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_enqwait_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_pres_ns.exchange(0, std::memory_order_relaxed) / 1000000));
+				const VKSwapChain::PresentStats ps = VKSwapChain::GetPresentStats();
+				const u64 acq_n = ps.acquire_count - s_prev_acq_count;
+				const double acq_ms = ps.acquire_total_ms - s_prev_acq_total_ms;
+				Console.WriteLn("LSFG acquire: avg=%.2fms n=%llu total=%llums.",
+					acq_n ? acq_ms / static_cast<double>(acq_n) : 0.0,
+					static_cast<unsigned long long>(acq_n),
+					static_cast<unsigned long long>(acq_ms));
+				s_prev_acq_count = ps.acquire_count;
+				s_prev_acq_total_ms = ps.acquire_total_ms;
+				Console.WriteLn("LSFG caller: submit=%llums pwg=%llums acq=%llums fence=%llums.",
+					static_cast<unsigned long long>(s_diag_submit_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_pwg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_cacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_fence_ns.exchange(0, std::memory_order_relaxed) / 1000000));
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
@@ -962,6 +983,11 @@ namespace GSLsfg
 		if (!swap_chain || !g_gs_device || !IsAvailable())
 			return false;
 
+		// Time the caller's vkAcquireNextImageKHR too (VKSwapChain's present
+		// statistics): the LSFG-side waits measured near zero, so the frame
+		// loop's remaining unmeasured block is the real image's acquire.
+		VKSwapChain::SetPresentStatsEnabled(true);
+
 		GSDeviceVK* dev = GSDeviceVK::GetInstance();
 		if (!dev)
 			return false;
@@ -1243,6 +1269,14 @@ namespace GSLsfg
 		s_presenter_drained_cv.notify_all();
 		if (s_presenter_thread.joinable())
 			s_presenter_thread.join();
+	}
+
+	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
+	{
+		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
+		s_diag_pwg_ns.fetch_add(static_cast<u64>(pwg_ms * 1e6), std::memory_order_relaxed);
+		s_diag_cacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
+		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
 	}
 
 	bool PresentWithGeneration(

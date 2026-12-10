@@ -143,6 +143,12 @@ namespace GSLsfg
 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
 		bool frame_has_new_content);
 
+	/// Accumulates caller-side frame timings (milliseconds per call) into the
+	/// LSFG diag window: the render submit, PresentWithGeneration as a whole,
+	/// the swap chain acquire that follows it, and command-buffer fence
+	/// waits. Reported by the "LSFG caller:" diag line.
+	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
+
 	/// The game's own frame, before it was scaled to the screen, and how the present drew it.
 	struct GameFrame
 	{

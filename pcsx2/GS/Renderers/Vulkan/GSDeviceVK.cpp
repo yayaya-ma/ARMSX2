@@ -2092,7 +2092,10 @@ void GSDeviceVK::ReportDeviceFault()
 void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 {
 	// Wait for this command buffer to be completed.
+	const Common::Timer::Value t_fence_start = Common::Timer::GetCurrentValue();
 	const VkResult res = vkWaitForFences(m_device, 1, &m_frame_resources[index].fence, VK_TRUE, UINT64_MAX);
+	GSLsfg::DiagNoteCallerTimes(0.0, 0.0, 0.0,
+		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_fence_start));
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
@@ -2246,7 +2249,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// on the write-combined road -- each of these calls returns on a compare.
 	FlushStreamRingWrites();
 
+	const Common::Timer::Value t_submit_start = Common::Timer::GetCurrentValue();
 	res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+	const double submit_ms =
+		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_submit_start);
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
@@ -2270,11 +2276,18 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// semaphore for its own copy, then presents the interpolated frames and the real one in
 		// order. It returns false without consuming anything if it cannot run this frame, which
 		// is the ordinary path on every build and device without it.
+		const Common::Timer::Value t_pwg_start = Common::Timer::GetCurrentValue();
 		if (GSLsfg::IsActive() &&
 			GSLsfg::PresentWithGeneration(m_present_queue, present_swap_chain,
 				present_swap_chain->GetRenderingFinishedSemaphore(), has_new_frame))
 		{
+			const double pwg_ms =
+				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_pwg_start);
+			const Common::Timer::Value t_acq_start = Common::Timer::GetCurrentValue();
 			present_swap_chain->AcquireNextImage();
+			const double acq_ms =
+				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
+			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
 			return;
 		}
 

@@ -1,6 +1,6 @@
-diff --git a/tmp/GSLsfg.waitdiag.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
 index 80047a1..7ae00cf 100644
---- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.waitdiag.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
 +++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
 @@ -288,6 +288,7 @@ namespace GSLsfg
  	bool IsActive() { return false; }
