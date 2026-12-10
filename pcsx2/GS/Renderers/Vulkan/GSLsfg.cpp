@@ -1347,6 +1347,7 @@ namespace GSLsfg
 		u32 slot_index = 0;
 		u64 frame_index = 0;
 		bool game_res = false;
+		size_t wanted = 0;
 		VkExtent2D capture_extent = {};
 		VkExtent2D guest_extent = {};
 		float draw_rect[4] = {};
@@ -1451,8 +1452,13 @@ namespace GSLsfg
 		const size_t acquire_budget = swap_chain->GetExtraAcquirableImages();
 		const size_t per_frame_images = std::max<u32>(s_multiplier, 2u) - 1u;
 		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
-		const size_t wanted = s_frame_gen->WantedGenerations(
-			std::min<size_t>(s_multiplier - 1u, acquire_budget));
+		// The pacer was asked on the GS thread, at enqueue time (see
+		// PresentWithGeneration): its Plan() call cadence IS its input, and
+		// on this thread the call times inherit every acquire wait and gate
+		// stall of the job pipeline — one slow job read as a >100ms frame
+		// interval, which stabilises the pacer into a second of zero
+		// generations, which made the next generating job slow again.
+		const size_t wanted = job.wanted;
 		const size_t available = s_frame_gen->GeneratedFrameCount();
 		const size_t generations = std::min(wanted, available);
 		if (generations == 0)
@@ -1870,6 +1876,14 @@ namespace GSLsfg
 		job.guest_extent = s_extent;
 		if (const GSTexture* const current = g_gs_device->GetCurrent())
 			job.guest_extent = {static_cast<u32>(current->GetWidth()), static_cast<u32>(current->GetHeight())};
+		// Ask the pacer HERE, on the GS thread: Plan() paces itself from the
+		// interval between calls, and this thread calls once per rendered
+		// frame at the frame's own cadence — the input the algorithm was
+		// written for. (Process() reads the resulting plan when the worker
+		// records the job; for captured frames the capture gate orders that
+		// read before the next frame's Plan() call.)
+		job.wanted = s_frame_gen->WantedGenerations(
+			std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages()));
 		EnqueueGenerationJob(job);
 		s_frame_index++;
 		// The worker never touches the swap chain's acquire cache; the reset
