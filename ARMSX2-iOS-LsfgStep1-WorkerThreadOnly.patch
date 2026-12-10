@@ -1,0 +1,145 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 7ae00cf..c220d35 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -37,6 +37,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <deque>
++#include <functional>
+ #include <optional>
+ #include <thread>
+ #include <vector>
+@@ -932,6 +933,7 @@ namespace GSLsfg
+ 	// Defined with the decoupled presenter further down; Shutdown stops it
+ 	// before the frame-generation state is torn down.
+ 	void StopPresenter();
++	void StopStepWorker();
+ 
+ 	bool IsActive() { return s_active; }
+ 
+@@ -939,6 +941,10 @@ namespace GSLsfg
+ 
+ 	void Shutdown()
+ 	{
++		// The step worker (below) runs the generation body; it is idle
++		// whenever Shutdown runs (only the GS thread posts to it, and it is
++		// the one calling Shutdown), so joining it here cannot deadlock.
++		StopStepWorker();
+ 		// The presenter presents swap chain images and waits on frame-slot
+ 		// semaphores; drain and join it before either is destroyed. It keeps
+ 		// presenting while stopping until the queue is empty.
+@@ -1271,6 +1277,74 @@ namespace GSLsfg
+ 			s_presenter_thread.join();
+ 	}
+ 
++	// --- Step worker (careful decoupling, step 1) --------------------------------
++	// A single worker thread that runs std::function tasks posted by the GS
++	// thread. Step 1 posts the WHOLE generation body and the GS thread waits
++	// for it to finish: zero pipelining, zero reordering — the only change
++	// versus the last stable build is WHICH thread executes the body. If
++	// this build loses the device, the body itself is not thread-safe and
++	// the hunt narrows to what it touches; if it is stable, later steps add
++	// pipelining one piece at a time.
++	std::thread s_step_thread;
++	std::mutex s_step_mutex;
++	std::condition_variable s_step_cv;
++	std::function<bool()> s_step_task;
++	bool s_step_done = false;
++	bool s_step_result = false;
++	bool s_step_stop = false;
++
++	void StepWorkerLoop()
++	{
++		for (;;)
++		{
++			std::function<bool()> task;
++			{
++				std::unique_lock lock(s_step_mutex);
++				s_step_cv.wait(lock, [] { return s_step_stop || s_step_task != nullptr; });
++				if (!s_step_task)
++				{
++					if (s_step_stop)
++						return;
++					continue;
++				}
++				task = std::move(s_step_task);
++				s_step_task = nullptr;
++			}
++			const bool result = task();
++			{
++				std::lock_guard lock(s_step_mutex);
++				s_step_result = result;
++				s_step_done = true;
++			}
++			s_step_cv.notify_all();
++		}
++	}
++
++	bool EnsureStepWorker()
++	{
++		std::lock_guard lock(s_step_mutex);
++		if (s_step_thread.joinable())
++			return true;
++		s_step_stop = false;
++		// No try/catch: the core builds with -fno-exceptions (same pattern
++		// as EnsurePresenter). A constructed thread is joinable; anything
++		// else leaves the worker down and the caller runs in line.
++		s_step_thread = std::thread(StepWorkerLoop);
++		return s_step_thread.joinable();
++	}
++
++	void StopStepWorker()
++	{
++		{
++			std::lock_guard lock(s_step_mutex);
++			if (!s_step_thread.joinable())
++				return;
++			s_step_stop = true;
++		}
++		s_step_cv.notify_all();
++		s_step_thread.join();
++	}
++
+ 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
+ 	{
+ 		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
+@@ -1279,7 +1353,7 @@ namespace GSLsfg
+ 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
+ 	}
+ 
+-	bool PresentWithGeneration(
++	bool PresentWithGenerationImpl(
+ 		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
+ 	{
+ 		// Consumed on every call, generating or not, so a copy from a declined frame is never read
+@@ -1645,6 +1719,29 @@ namespace GSLsfg
+ 		NoteFramesDisplayed(1, presented_generated);
+ 		return true;
+ 	}
++
++	bool PresentWithGeneration(
++		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
++	{
++		// Step 1 (see the step worker above): run the body on the worker
++		// thread and wait for it. Everything the body does — recording,
++		// submits, acquires, presents via the presenter thread — happens in
++		// exactly the same order as the in-line build; only the executing
++		// thread differs.
++		if (!EnsureStepWorker())
++			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content);
++		{
++			std::lock_guard lock(s_step_mutex);
++			s_step_done = false;
++			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content] {
++				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content);
++			};
++		}
++		s_step_cv.notify_all();
++		std::unique_lock lock(s_step_mutex);
++		s_step_cv.wait(lock, [] { return s_step_done; });
++		return s_step_result;
++	}
+ } // namespace GSLsfg
+ 
+ #endif // ARMSX2_HAS_LSFG

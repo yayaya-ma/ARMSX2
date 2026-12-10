@@ -1145,12 +1145,6 @@ VkFormat VKSwapChain::GetTextureFormat() const
 	return m_images[m_current_image]->GetVkFormat();
 }
 
-std::mutex& VKSwapChain::AcquireMutex()
-{
-	static std::mutex s_mutex;
-	return s_mutex;
-}
-
 VkResult VKSwapChain::AcquireNextImage()
 {
 	if (m_image_acquire_result.has_value())
@@ -1175,15 +1169,9 @@ VkResult VKSwapChain::AcquireNextImage()
 	// 2 s is orders of magnitude beyond any legitimate acquire (a stalled compositor is tens of
 	// ms), so this cannot trip during normal rendering.
 	static constexpr u64 ACQUIRE_TIMEOUT_NS = 2'000'000'000ull;
-	VkResult res;
-	{
-		// The LSFG generation worker acquires from this same swap chain on
-		// its own thread; the call itself must not overlap with one of ours.
-		std::lock_guard acquire_lock(AcquireMutex());
-		res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
-			ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
-			&m_current_image);
-	}
+	VkResult res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
+		ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
+		&m_current_image);
 	if (stats)
 	{
 		const double elapsed_ms =
