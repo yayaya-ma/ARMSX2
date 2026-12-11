@@ -2294,8 +2294,9 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	{
 		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 		// submit is serialised against the frame-generation step worker's submit
-		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Today the GS thread
-		// waits for that job before it can submit again, so the lock is uncontended.
+		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Since step 3f the
+		// GS thread no longer waits for the job first, so the lock now genuinely
+		// contends — that contention is the overlap working as intended.
 		std::lock_guard lock(GSLsfg::GetGraphicsQueueSubmitMutex());
 		res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
 	}
@@ -3701,16 +3702,25 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 
 void GSDeviceVK::UpdateFrameGeneration()
 {
-	// Step 3c (LSFG): a generation job from the previous frame may still be
-	// running on the step worker. Everything below can shut frame generation
-	// down, bring it back up against a rebuilt chain, or rebuild the swap
-	// chain itself — all of which destroy state the job is using — so wait
-	// for the job to finish first. This is the top of every present, before
-	// the acquire; the resize handling later in DoBeginPresent is covered
-	// by the same wait, because no job can be posted between here and there
-	// (posting happens in EndPresent's SubmitCommandBuffer). A no-op when
-	// nothing is outstanding, and in builds without LSFG.
-	GSLsfg::WaitForPendingJob();
+	// Step 3f (LSFG): no blanket wait for the previous frame's generation
+	// job here. Steps 3c-3e waited at this point, before anything else in
+	// the present, and step 3e's measurements showed what that cost: the
+	// post is the last act of the previous present, so the job had almost
+	// no runway before this wait and it came out at the job's full length
+	// (1,614-3,402ms of every ~10s window, about 4-8.4ms of the 25ms
+	// frame). The depth-1 gate now lives only in the post path, where the
+	// job has had a whole frame's recording and submit as runway, and
+	// this function waits only on the paths that actually change
+	// frame-generation state, immediately before the change: the Shutdown
+	// and the swap chain rebuild below. (Initialize waits at its own
+	// re-initialisation point, and the resize/surface recovery later in
+	// DoBeginPresent waits there, for the same reason.) The checks that
+	// run on every frame only read state the job never writes — the
+	// settings, the DLL verdict state (mutex- and atomic-guarded inside
+	// GSLsfg), and swap chain properties fixed when the chain was built —
+	// so evaluating them under a running job is safe. A no-op wait on the
+	// frames that take a change path with nothing outstanding, and in
+	// builds without LSFG.
 
 	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
 	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
@@ -3720,15 +3730,19 @@ void GSDeviceVK::UpdateFrameGeneration()
 	if (!GSConfig.LsfgEnabled || !GSLsfg::IsAvailable())
 	{
 		if (GSLsfg::IsActive())
+		{
+			GSLsfg::WaitForPendingJob();
 			GSLsfg::Shutdown();
+		}
 		return;
 	}
 
 	if (GSLsfg::SwapChainNeedsRebuild(m_swap_chain->GetPresentMode(), m_swap_chain->GetExtraAcquirableImages(),
-			m_swap_chain->IsSizedForFrameGeneration()) &&
-		!RebuildSwapChainForFrameGeneration())
+			m_swap_chain->IsSizedForFrameGeneration()))
 	{
-		return;
+		GSLsfg::WaitForPendingJob();
+		if (!RebuildSwapChainForFrameGeneration())
+			return;
 	}
 
 	GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
@@ -3860,8 +3874,9 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 
 	// Step 3e (LSFG diagnostics): time the rest of this function and its
 	// two unmeasured sub-segments — the UpdateFrameGeneration call (whose
-	// first act, with LSFG active, is waiting for the previous generation
-	// job) and the acquire sequence below — and note all three on every
+	// first act, with LSFG active, was waiting for the previous
+	// generation job until step 3f made that wait change-only) and the
+	// acquire sequence below — and note all three on every
 	// exit from here on. The acquire guard is declared after the begin
 	// guard so it is destroyed first and its segment is filled in before
 	// the begin guard reads it. Measurement only.
@@ -3917,6 +3932,15 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 		m_resize_requested = true;
 	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 	{
+		// Step 3f (LSFG): the recovery below destroys or rebuilds the swap
+		// chain (ResizeWindow, DestroySurface, RecreateSurface). Through
+		// step 3e the wait at the top of UpdateFrameGeneration had already
+		// drained any generation job before this point; with that wait
+		// gone, a job from the previous frame may still be running
+		// against the old chain, so wait for it here, immediately before
+		// the destruction. This block runs only on resize and
+		// surface-loss frames, never in the steady state.
+		GSLsfg::WaitForPendingJob();
 		m_swap_chain->ReleaseCurrentImage();
 
 		if (res == VK_ERROR_OUT_OF_DATE_KHR)

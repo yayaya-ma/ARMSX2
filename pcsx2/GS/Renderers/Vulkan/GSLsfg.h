@@ -120,9 +120,12 @@ namespace GSLsfg
 	/// without waiting, so a job can still be running when the next present
 	/// begins; anything that shuts frame generation down, reinitialises it,
 	/// or rebuilds the swap chain must call this first, or the job would be
-	/// left using state that is being destroyed under it. GSDeviceVK calls
-	/// it at the top of UpdateFrameGeneration(), which is where all three
-	/// happen. A no-op when nothing is outstanding (and in builds without
+	/// left using state that is being destroyed under it. Since step 3f the
+	/// calls sit at the change points themselves, not at the top of every
+	/// present: UpdateFrameGeneration() waits only on its shutdown and
+	/// chain-rebuild paths, Initialize() waits at its own re-initialisation
+	/// point, and DoBeginPresent() waits before its resize/surface
+	/// recovery. A no-op when nothing is outstanding (and in builds without
 	/// LSFG).
 	void WaitForPendingJob();
 
@@ -180,9 +183,11 @@ namespace GSLsfg
 	/// Step 3e: accumulates the GS thread's present-path segments that the
 	/// caller line does not cover (milliseconds per call): DoBeginPresent
 	/// from UpdateFrameGeneration to the present render pass (total), the
-	/// UpdateFrameGeneration call itself (whose first act is waiting for
-	/// the previous generation job), and DoBeginPresent's swap chain
-	/// acquire sequence. Reported by the "LSFG path:" diag line.
+	/// UpdateFrameGeneration call itself (which waited for the previous
+	/// generation job on every frame until step 3f made the wait
+	/// change-only, so a healthy step 3f window reads ~0 here), and
+	/// DoBeginPresent's swap chain acquire sequence. Reported by the
+	/// "LSFG path:" diag line.
 	void DiagNoteBeginPresent(double total_ms, double update_fg_ms, double acquire_ms);
 
 	/// Step 3e: accumulates the composition recording interval (the
@@ -194,9 +199,9 @@ namespace GSLsfg
 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
 	/// (GSDeviceVK::SubmitCommandBuffer) and the frame-generation step worker
 	/// (PresentWithGenerationImpl). Vulkan requires external synchronisation for queue
-	/// access; in the current synchronous design the two submits can never overlap, so the
-	/// lock is uncontended — it is the plumbing the later asynchronous step needs, landed
-	/// while it is still a no-op. The spin submit (GSDeviceVK::SubmitSpinCommand) is
+	/// access; the lock was landed (step 3a) while the design was still synchronous
+	/// and it could not contend, and since step 3f the two submits genuinely overlap
+	/// and it is load-bearing. The spin submit (GSDeviceVK::SubmitSpinCommand) is
 	/// deliberately not covered: it runs on the GS thread only, in program order after the
 	/// GS thread's own submit. Never held across the step wait, so it cannot deadlock
 	/// against the step mutex. A stub exists for builds without LSFG.

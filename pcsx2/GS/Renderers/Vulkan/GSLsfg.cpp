@@ -992,7 +992,7 @@ namespace GSLsfg
 	// before the frame-generation state is torn down.
 	void StopPresenter();
 	void StopStepWorker();
-	void WaitForStepJob();
+	void WaitForStepJobComplete();
 
 	bool IsActive() { return s_active; }
 
@@ -1077,6 +1077,18 @@ namespace GSLsfg
 		{
 			return true; // idempotent; nothing changed
 		}
+
+		// Step 3f: a re-initialisation follows — the unchanged case has
+		// already returned above, and the reads up to here (chain geometry
+		// and format, the settings, our own state) are all reads the job
+		// never writes, so they were safe under a running job. Wait for
+		// the job here, immediately before the teardown below, instead of
+		// at the top of every present. Shutdown's own drain in
+		// StopStepWorker would catch the job anyway; the explicit wait
+		// keeps the rule "no job is outstanding when frame-generation
+		// state changes" true at the change point itself, not just as a
+		// side effect of the stop that follows.
+		WaitForStepJobComplete();
 
 		Shutdown();
 
@@ -1169,17 +1181,26 @@ namespace GSLsfg
 		if (!frame || !frame->image || !s_active || !s_capture.image || s_extent.width == 0 || s_extent.height == 0)
 			return;
 
-		// Step 2: do not record this overwrite until the previous
-		// generation job is done reading s_capture. Both submits land on
-		// the same queue, so submission order is what orders that read
-		// before this write (see the barrier note below). Since step 3c
-		// posting no longer waits; in practice WaitForPendingJob at the
-		// top of this frame's DoBeginPresent has already drained the job
-		// before EndPresent records this, so the bounded wait here is the
-		// backstop for any present path that records a capture without
-		// one. A job that outlasts it degrades one frame's interpolation
-		// to a stale capture rather than wedging the GS thread.
-		WaitForStepJob();
+		// Step 2 waited here (bounded) until the previous generation job
+		// was done reading s_capture, and through step 3e that was free:
+		// the frame-start wait had always drained the job already. Step
+		// 3f removed the frame-start wait, which would have made this the
+		// effective depth-1 gate — sitting before this frame's submit, so
+		// the job and the submit would never overlap and the step would
+		// gain nothing. The wait is gone because the job no longer reads
+		// anything this function writes: the wrapper consumes s_captured
+		// and snapshots the capture extent, draw rectangle and filter at
+		// post time (see PresentWithGeneration), so the writes below
+		// cannot race it. What remains shared is the capture image's
+		// contents, and both submits land on the same queue, so
+		// submission order still orders any given pair of accesses (see
+		// the barrier note below). If the GS thread laps the job, this
+		// blit can be submitted before the job's generation submit and
+		// the job samples this frame's capture instead of its own — one
+		// frame of interpolation from the neighbouring capture, with the
+		// dimensions still the ones it was posted with, and it corrects
+		// itself on the next frame. That bounded degradation is the price
+		// of the overlap, paid knowingly.
 
 		const s32 game_w = frame->src[2] - frame->src[0];
 		const s32 game_h = frame->src[3] - frame->src[1];
@@ -1374,16 +1395,18 @@ namespace GSLsfg
 	// Step 3a: serialises vkQueueSubmit on the graphics queue between the GS thread
 	// (GSDeviceVK::SubmitCommandBuffer) and this step worker (the generation submit in
 	// PresentWithGenerationImpl). Vulkan requires external synchronisation for queue access;
-	// today the GS thread waits for the job before it can submit again, so the two submits
-	// can never overlap and this lock is uncontended — it is the plumbing the later
-	// asynchronous step needs, landed while it is still a no-op. Never held across the
+	// it was landed while the GS thread still waited for the job before it could submit
+	// again, so the two submits could never overlap and the lock was uncontended. Since
+	// step 3f the GS thread no longer waits first, the submits genuinely overlap, and
+	// this lock is what makes that safe. Never held across the
 	// step wait (the GS thread locks it only around its own submit, the worker only around
 	// its own), so it cannot deadlock against s_step_mutex.
 	std::mutex s_graphics_queue_submit_mutex;
 	std::condition_variable s_step_cv;
 	std::function<bool()> s_step_task;
 	// True when no job is outstanding — including before the first job was
-	// ever posted — so WaitForStepJob (below) is a no-op until a job exists.
+	// ever posted — so WaitForStepJobComplete (below) is a no-op until a
+	// job exists.
 	bool s_step_done = true;
 	bool s_step_result = false;
 	bool s_step_stop = false;
@@ -1459,28 +1482,19 @@ namespace GSLsfg
 		s_step_thread.join();
 	}
 
-	// Step 2: the GS thread waits for the outstanding step job before
-	// overwriting state the job reads (CaptureGameFrame). In the current
-	// synchronous design PresentWithGeneration already waited before it
-	// returned, so this is always immediate; it is the seam the later
-	// asynchronous step needs, landed here while it is still a no-op.
-	// Bounded like the old decoupled patch's capture gate: a worker that
-	// never resolves must degrade to a possibly-stale capture for one
-	// frame, never a wedged GS thread.
-	void WaitForStepJob()
-	{
-		std::unique_lock lock(s_step_mutex);
-		s_step_cv.wait_for(lock, std::chrono::milliseconds(250), [] { return s_step_done; });
-	}
-
-	// Step 3c: the unbounded form of the wait above, for the two places
-	// that must not proceed while a job is outstanding: the depth-1 gate
-	// in PresentWithGeneration (a second post into the single task slot
-	// would overwrite the first) and WaitForPendingJob (teardown must not
-	// overtake the job). The job's own waits are all bounded — slot fence,
+	// Step 3c: the unbounded step wait, for the places that must not
+	// proceed while a job is outstanding: the depth-1 gate in
+	// PresentWithGeneration (a second post into the single task slot
+	// would overwrite the first), WaitForPendingJob (teardown must not
+	// overtake the job), and Initialize's re-initialisation point. The
+	// job's own waits are all bounded — slot fence,
 	// acquires, presenter backpressure against a thread that always
 	// drains — so this returns unless the worker itself is wedged, in
-	// which case proceeding would be strictly worse.
+	// which case proceeding would be strictly worse. (Step 2's bounded
+	// 250ms form guarded CaptureGameFrame's overwrite of s_capture; step
+	// 3f retired it when the capture state moved into the post-time
+	// snapshots and the overwrite stopped racing the job — see
+	// CaptureGameFrame.)
 	void WaitForStepJobComplete()
 	{
 		std::unique_lock lock(s_step_mutex);
@@ -1510,12 +1524,15 @@ namespace GSLsfg
 
 	void WaitForPendingJob()
 	{
-		// Called by GSDeviceVK at the top of UpdateFrameGeneration(),
-		// before anything that can shut frame generation down, bring it
-		// back up, or rebuild the swap chain. Since step 3c a job from the
-		// previous frame may still be running on the step worker; it has
-		// to be finished before the state it uses goes away. (Shutdown
-		// does not rely on this: StopStepWorker drains on its own.)
+		// Called by GSDeviceVK at the points that change state under a
+		// possibly-running job: UpdateFrameGeneration()'s shutdown and
+		// swap-chain-rebuild paths, and DoBeginPresent()'s resize/surface
+		// recovery. Since step 3c a job from the previous frame may still
+		// be running on the step worker; it has to be finished before the
+		// state it uses goes away. (Shutdown does not rely on this:
+		// StopStepWorker drains on its own. Initialize() does not call
+		// this either: its re-initialisation point waits on
+		// WaitForStepJobComplete directly.)
 		WaitForStepJobComplete();
 	}
 
@@ -1547,11 +1564,20 @@ namespace GSLsfg
 
 	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
 		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok,
-		size_t wanted, VkExtent2D guest_extent, bool posted)
+		size_t wanted, VkExtent2D guest_extent, bool captured, VkExtent2D capture_extent,
+		std::array<float, 4> draw_rect, bool draw_linear, bool posted)
 	{
-		// Consumed on every call, generating or not, so a copy from a declined frame is never read
-		// as a later frame's.
-		const bool captured = std::exchange(s_captured, false);
+		// The capture flag was consumed by the wrapper, on the GS thread
+		// at post time, and arrives as `captured` — consumed on every
+		// posted or inline call, generating or not, so a copy from a
+		// declined frame is never read as a later frame's. It used to be
+		// exchanged here, at job start (step 2), when a frame-start wait
+		// guaranteed the next CaptureGameFrame could not have run yet.
+		// Since step 3f there is no such wait, and CaptureGameFrame
+		// rewrites the flag — and the capture extent, draw rectangle and
+		// filter with it — while a lapped job is still starting, so the
+		// consume and the snapshots of all four moved to the post, with
+		// the rest (see PresentWithGeneration).
 
 		// Step 3b: this decline stays the caller's. Frame generation is not
 		// running (or there is no swap chain to present into), so there is
@@ -1696,9 +1722,9 @@ namespace GSLsfg
 			// to the copy frame generation begins with and makes the captured frame visible to it.
 			TransitionImage(slot.cmd, *s_capture.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-			s_frame_gen->Process(*s_device, cmdbuf, *s_capture.image, s_gen_images[0].view, s_capture_extent,
-				s_format, s_capture_extent);
-			s_last_run_extent = s_capture_extent;
+			s_frame_gen->Process(*s_device, cmdbuf, *s_capture.image, s_gen_images[0].view, capture_extent,
+				s_format, capture_extent);
+			s_last_run_extent = capture_extent;
 		}
 		else
 		{
@@ -1834,8 +1860,8 @@ namespace GSLsfg
 				const auto edge = [](float v, u32 limit) {
 					return static_cast<s32>(std::clamp<long>(std::lround(v), 0, static_cast<long>(limit)));
 				};
-				const s32 x0 = edge(s_draw_rect[0], s_extent.width), y0 = edge(s_draw_rect[1], s_extent.height);
-				const s32 x1 = edge(s_draw_rect[2], s_extent.width), y1 = edge(s_draw_rect[3], s_extent.height);
+				const s32 x0 = edge(draw_rect[0], s_extent.width), y0 = edge(draw_rect[1], s_extent.height);
+				const s32 x1 = edge(draw_rect[2], s_extent.width), y1 = edge(draw_rect[3], s_extent.height);
 				if (x0 > 0 || y0 > 0 || x1 < static_cast<s32>(s_extent.width) || y1 < static_cast<s32>(s_extent.height))
 				{
 					const VkClearColorValue black = {};
@@ -1848,12 +1874,12 @@ namespace GSLsfg
 				{
 					VkImageBlit blit = {};
 					blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-					blit.srcOffsets[1] = {static_cast<s32>(s_capture_extent.width), static_cast<s32>(s_capture_extent.height), 1};
+					blit.srcOffsets[1] = {static_cast<s32>(capture_extent.width), static_cast<s32>(capture_extent.height), 1};
 					blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 					blit.dstOffsets[0] = {x0, y0, 0};
 					blit.dstOffsets[1] = {x1, y1, 1};
 					vkCmdBlitImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, s_draw_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, draw_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 				}
 			}
 			else
@@ -1934,8 +1960,9 @@ namespace GSLsfg
 		// The fence is what lets this slot be reused safely N frames from now.
 		// Step 3a: the graphics queue needs external synchronisation, so this submit is
 		// serialised against the GS thread's submit in GSDeviceVK::SubmitCommandBuffer
-		// with the shared mutex (see GetGraphicsQueueSubmitMutex). Today the GS thread is
-		// waiting for this job, so the lock is uncontended.
+		// with the shared mutex (see GetGraphicsQueueSubmitMutex). Since step 3f the
+		// GS thread submits the next frame while this runs, so the lock now contends —
+		// that contention is the overlap working as intended.
 		VkResult submit_res;
 		{
 			std::lock_guard lock(s_graphics_queue_submit_mutex);
@@ -2015,6 +2042,14 @@ namespace GSLsfg
 		// theirs here: once a job is posted, the worker owns the state
 		// until the next gate. (Steps 1-3b posted the same job and then
 		// waited for it; the wait is the only thing that moved.)
+		// Step 3f: this gate is now the only steady-state wait. Through
+		// step 3e, UpdateFrameGeneration also waited at the top of every
+		// DoBeginPresent — and because the post is the last act of a
+		// present, the job had almost no runway before that wait, so it
+		// cost the job's full length (step 3e measured it as the missing
+		// ~4-8.4ms of the 25ms frame). Here the job has had the whole of
+		// this frame — its recording and its ~15ms submit — to run in,
+		// so in the steady state the gate finds it already done.
 		WaitForStepJobComplete();
 
 		// The declines that stay synchronous. A posted job's result is
@@ -2042,8 +2077,10 @@ namespace GSLsfg
 		// The resize-transient frame stays the caller's as well (step
 		// 3b): its present result feeds the caller's resize request, which
 		// a posted job could never report back. Checking here loses
-		// nothing — the geometry only changes on this thread, with jobs
-		// drained (WaitForPendingJob at the top of DoBeginPresent) — and
+		// nothing — the geometry only changes on this thread, and every
+		// change point drains the job first (UpdateFrameGeneration's
+		// conditional waits and DoBeginPresent's resize recovery since
+		// step 3f; the frame-start blanket wait before that) — and
 		// the impl keeps a self-present backstop for the posted case
 		// regardless. The bookkeeping matches what the impl did on this
 		// path, and it runs after the gate, so the counters it touches
@@ -2064,6 +2101,23 @@ namespace GSLsfg
 		// identical to what the impl used to read.
 		const u32 real_index = swap_chain->GetCurrentImageIndex();
 		const VkImage real_image = swap_chain->GetImage(real_index);
+		// Step 3f: the capture state joins the snapshots. The impl used
+		// to consume s_captured itself, at job start, and read the
+		// capture extent, draw rectangle and filter live — safe while a
+		// frame-start wait guaranteed the next CaptureGameFrame had not
+		// run yet. With that wait gone, CaptureGameFrame (in the next
+		// frame's EndPresent, before its submit) rewrites all four while
+		// a lapped job may still be starting, so the consume and the
+		// values move here, to the same side of the gate as everything
+		// else the job needs. The consume keeps its exact reach: frames
+		// the two declines above turned away never consumed the flag
+		// (the impl never ran), and frames that reach this point always
+		// did. What the snapshot cannot cover is the capture image's
+		// contents — see CaptureGameFrame for the bounded consequence.
+		const bool captured = std::exchange(s_captured, false);
+		const VkExtent2D capture_extent = s_capture_extent;
+		const std::array<float, 4> draw_rect = {s_draw_rect[0], s_draw_rect[1], s_draw_rect[2], s_draw_rect[3]};
+		const bool draw_linear = s_draw_linear;
 		// Step 3a: read the ImGui overlay on the GS thread, before posting, into this
 		// frame's slot (see PrepareOverlay). The worker must not read ImGui draw data:
 		// once posting stops waiting, the GS thread draws the next frame's overlay while
@@ -2076,15 +2130,16 @@ namespace GSLsfg
 		// for it here first — the same 200ms bound as the slot wait in the impl. If it
 		// has not signalled, leave the buffers alone and take the finished-screen path
 		// for this frame (overlay_ok false), exactly as a failed PrepareOverlay did.
-		// The s_captured peek mirrors the old short-circuit (captured && PrepareOverlay):
-		// with no captured game frame there is no overlay to prepare.
+		// The `captured` snapshot above mirrors the old short-circuit
+		// (captured && PrepareOverlay): with no captured game frame there
+		// is no overlay to prepare.
 		u32 slot_index = 0;
 		bool overlay_ok = true;
 		if (s_active && !s_slots.empty())
 		{
 			slot_index = static_cast<u32>(s_frame_index % s_slots.size());
 			FrameSlot& slot = s_slots[slot_index];
-			if (s_captured)
+			if (captured)
 			{
 				const bool fence_done = !slot.submitted ||
 					vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, 200ull * 1000 * 1000) == VK_SUCCESS;
@@ -2130,16 +2185,19 @@ namespace GSLsfg
 			// keep the synchronous contract — the impl's result IS the
 			// answer here, including a false from its resize backstop.
 			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
-				real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, false);
+				real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent,
+				draw_rect, draw_linear, false);
 		}
 		{
 			std::lock_guard lock(s_step_mutex);
 			s_step_done = false;
 			s_step_posted_ns = DiagNowNs();
 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
-				real_image, slot_index, overlay_ok, wanted, guest_extent] {
+				real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent, draw_rect,
+				draw_linear] {
 				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
-					real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, true);
+					real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent,
+					draw_rect, draw_linear, true);
 			};
 		}
 		s_step_cv.notify_all();
