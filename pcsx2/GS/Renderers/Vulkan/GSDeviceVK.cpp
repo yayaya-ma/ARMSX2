@@ -2290,11 +2290,16 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		{
 			const double pwg_ms =
 				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_pwg_start);
-			const Common::Timer::Value t_acq_start = Common::Timer::GetCurrentValue();
-			present_swap_chain->AcquireNextImage();
-			const double acq_ms =
-				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
-			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
+			// Step 3d (LSFG): no caller pre-acquire on this path. It held one of
+			// the three swap chain images for the whole record + submit of the
+			// next frame, starving the generation job's own acquires. The next
+			// frame acquires its image in DoBeginPresent instead, when it is
+			// actually needed: the acquire cache is empty by then (the wrapper
+			// cleared it before posting), so that acquire is a real one, and it
+			// stays serialised against the job's acquires by
+			// VKSwapChain::AcquireMutex(). acq therefore reports 0 on this path;
+			// the acquire cost itself shows in the swap chain's acquire stats.
+			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, 0.0, 0.0);
 			return;
 		}
 
