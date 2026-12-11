@@ -1169,9 +1169,17 @@ VkResult VKSwapChain::AcquireNextImage()
 	// 2 s is orders of magnitude beyond any legitimate acquire (a stalled compositor is tens of
 	// ms), so this cannot trip during normal rendering.
 	static constexpr u64 ACQUIRE_TIMEOUT_NS = 2'000'000'000ull;
-	VkResult res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
-		ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
-		&m_current_image);
+	VkResult res;
+	{
+		// Frame generation acquires its generated frames' images from its
+		// worker thread (GSLsfg) at the same time as this can run on the GS
+		// thread; vkAcquireNextImageKHR needs the swap chain externally
+		// synchronised, so both sides take AcquireMutex() around the call.
+		std::lock_guard lock(m_acquire_mutex);
+		res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
+			ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
+			&m_current_image);
+	}
 	if (stats)
 	{
 		const double elapsed_ms =

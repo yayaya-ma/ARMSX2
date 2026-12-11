@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -126,6 +127,14 @@ public:
 	void ReleaseCurrentImage();
 	void ResetImageAcquireResult();
 
+	/// Serialises vkAcquireNextImageKHR calls on this chain. Since LSFG step
+	/// 3c, frame generation acquires its extra images from its worker thread
+	/// while the GS thread acquires the next real image at the end of the
+	/// same present, and the Vulkan call needs the swap chain externally
+	/// synchronised. The lock covers only the call itself, never a wait on
+	/// what it returns.
+	std::mutex& AcquireMutex() { return m_acquire_mutex; }
+
 	bool RecreateSurface(const WindowInfo& new_wi);
 	bool ResizeSwapChain(u32 new_width = 0, u32 new_height = 0, float new_scale = 1.0f);
 
@@ -179,4 +188,6 @@ private:
 
 	std::optional<VkResult> m_image_acquire_result;
 	std::optional<bool> m_exclusive_fullscreen_control;
+
+	std::mutex m_acquire_mutex;
 };

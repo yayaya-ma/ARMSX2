@@ -3121,15 +3121,30 @@ void GSDeviceVK::SubmitSpinCommand(u32 index, u32 cycles)
 		submit_info.pWaitSemaphores = &resources.semaphore;
 		submit_info.pWaitDstStageMask = sema_waits;
 	}
-	// Step 3a (LSFG): deliberately NOT under the graphics-queue submit mutex. This submit
-	// runs on the GS thread only, in program order right after SubmitCommandBuffer's own
-	// submit above, so it is already serialised against it; the step worker never submits
-	// to the spin queue. Note the selector prefers a distinct queue for spinning (an async
-	// compute family, else queue index 1 in the graphics family) and only aliases the
-	// graphics queue itself when the family has a single queue (m_spin_queue_is_graphics_queue):
-	// if that aliasing holds on a device, the asynchronous step must bring this submit
-	// under the mutex too, or confirm spinning does not run on that path.
-	vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
+	// Step 3a (LSFG): this submit was deliberately left outside the
+	// graphics-queue submit mutex while posting was synchronous — it runs
+	// on the GS thread only, in program order right after
+	// SubmitCommandBuffer's own submit, so it was already serialised
+	// against it, and the step worker never submits to the spin queue.
+	// The selector prefers a distinct queue for spinning (an async
+	// compute family, else queue index 1 in the graphics family) and only
+	// aliases the graphics queue itself when the family has a single
+	// queue (m_spin_queue_is_graphics_queue) — the case on a
+	// single-queue device such as MoltenVK's. Since step 3c a generation
+	// job can be running when an out-of-turn SubmitCommandBuffer reaches
+	// this submit, so when the queues alias it takes the same mutex as
+	// every other graphics-queue submit; when they do not, nothing
+	// changes. SubmitCommandBuffer's own lock is already released by
+	// here (it is scoped to its submit), so this cannot nest.
+	if (m_spin_queue_is_graphics_queue)
+	{
+		std::lock_guard lock(GSLsfg::GetGraphicsQueueSubmitMutex());
+		vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
+	}
+	else
+	{
+		vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
+	}
 	resources.in_progress = true;
 	resources.cycles = cycles;
 }
@@ -3645,6 +3660,17 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 
 void GSDeviceVK::UpdateFrameGeneration()
 {
+	// Step 3c (LSFG): a generation job from the previous frame may still be
+	// running on the step worker. Everything below can shut frame generation
+	// down, bring it back up against a rebuilt chain, or rebuild the swap
+	// chain itself — all of which destroy state the job is using — so wait
+	// for the job to finish first. This is the top of every present, before
+	// the acquire; the resize handling later in DoBeginPresent is covered
+	// by the same wait, because no job can be posted between here and there
+	// (posting happens in EndPresent's SubmitCommandBuffer). A no-op when
+	// nothing is outstanding, and in builds without LSFG.
+	GSLsfg::WaitForPendingJob();
+
 	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
 	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
 	// the swapchain geometry actually changed. The path goes in first because availability is partly

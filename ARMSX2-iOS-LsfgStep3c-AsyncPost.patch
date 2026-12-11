@@ -1,0 +1,564 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 154e7f4..514a9f1 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -286,6 +286,7 @@ namespace GSLsfg
+ {
+ 	bool Initialize(VKSwapChain*, u32) { return false; }
+ 	void Shutdown() {}
++	void WaitForPendingJob() {}
+ 	bool IsActive() { return false; }
+ 	u32 GetMultiplier() { return 1; }
+ 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
+@@ -467,7 +468,7 @@ namespace GSLsfg
+ 		u64 s_prev_acq_count = 0;    // VKSwapChain acquire stats at the previous window
+ 		double s_prev_acq_total_ms = 0.0;
+ 		std::atomic<u64> s_diag_submit_ns{0}; // caller: vkQueueSubmit of the render work
+-		std::atomic<u64> s_diag_pwg_ns{0};    // caller: PresentWithGeneration as a whole
++		std::atomic<u64> s_diag_pwg_ns{0};    // caller: PresentWithGeneration (gate + post since step 3c)
+ 		std::atomic<u64> s_diag_cacq_ns{0};   // caller: the pre-acquire after the present
+ 		std::atomic<u64> s_diag_fence_ns{0};  // caller: command-buffer fence waits
+ 
+@@ -950,9 +951,15 @@ namespace GSLsfg
+ 
+ 	void Shutdown()
+ 	{
+-		// The step worker (below) runs the generation body; it is idle
+-		// whenever Shutdown runs (only the GS thread posts to it, and it is
+-		// the one calling Shutdown), so joining it here cannot deadlock.
++		// The step worker (below) runs the generation body. Since step 3c a
++		// job can still be outstanding when Shutdown runs — posting no
++		// longer waits — so the drain inside StopStepWorker is load-bearing
++		// now, not a formality: the worker finishes the posted job before it
++		// honours the stop, and the join returns only after that. It cannot
++		// deadlock: the job's waits are its slot fence, its bounded
++		// acquires, and the presenter queue (the presenter is stopped only
++		// after the worker, below), and its one lock — the graphics-queue
++		// submit mutex — is never held by a thread calling Shutdown.
+ 		StopStepWorker();
+ 		// The presenter presents swap chain images and waits on frame-slot
+ 		// semaphores; drain and join it before either is destroyed. It keeps
+@@ -1116,10 +1123,13 @@ namespace GSLsfg
+ 		// Step 2: do not record this overwrite until the previous
+ 		// generation job is done reading s_capture. Both submits land on
+ 		// the same queue, so submission order is what orders that read
+-		// before this write (see the barrier note below). Today the GS
+-		// thread already waited inside PresentWithGeneration, so this
+-		// returns at once; it becomes load-bearing when posting stops
+-		// waiting.
++		// before this write (see the barrier note below). Since step 3c
++		// posting no longer waits; in practice WaitForPendingJob at the
++		// top of this frame's DoBeginPresent has already drained the job
++		// before EndPresent records this, so the bounded wait here is the
++		// backstop for any present path that records a capture without
++		// one. A job that outlasts it degrades one frame's interpolation
++		// to a stale capture rather than wedging the GS thread.
+ 		WaitForStepJob();
+ 
+ 		const s32 game_w = frame->src[2] - frame->src[0];
+@@ -1393,6 +1403,20 @@ namespace GSLsfg
+ 		s_step_cv.wait_for(lock, std::chrono::milliseconds(250), [] { return s_step_done; });
+ 	}
+ 
++	// Step 3c: the unbounded form of the wait above, for the two places
++	// that must not proceed while a job is outstanding: the depth-1 gate
++	// in PresentWithGeneration (a second post into the single task slot
++	// would overwrite the first) and WaitForPendingJob (teardown must not
++	// overtake the job). The job's own waits are all bounded — slot fence,
++	// acquires, presenter backpressure against a thread that always
++	// drains — so this returns unless the worker itself is wedged, in
++	// which case proceeding would be strictly worse.
++	void WaitForStepJobComplete()
++	{
++		std::unique_lock lock(s_step_mutex);
++		s_step_cv.wait(lock, [] { return s_step_done; });
++	}
++
+ 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
+ 	{
+ 		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
+@@ -1401,6 +1425,17 @@ namespace GSLsfg
+ 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
+ 	}
+ 
++	void WaitForPendingJob()
++	{
++		// Called by GSDeviceVK at the top of UpdateFrameGeneration(),
++		// before anything that can shut frame generation down, bring it
++		// back up, or rebuild the swap chain. Since step 3c a job from the
++		// previous frame may still be running on the step worker; it has
++		// to be finished before the state it uses goes away. (Shutdown
++		// does not rely on this: StopStepWorker drains on its own.)
++		WaitForStepJobComplete();
++	}
++
+ 	// Step 3a: the graphics-queue submit mutex, shared with GSDeviceVK (see GSLsfg.h).
+ 	std::mutex& GetGraphicsQueueSubmitMutex() { return s_graphics_queue_submit_mutex; }
+ 
+@@ -1428,7 +1463,8 @@ namespace GSLsfg
+ 	}
+ 
+ 	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
+-		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok)
++		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok,
++		size_t wanted, VkExtent2D guest_extent, bool posted)
+ 	{
+ 		// Consumed on every call, generating or not, so a copy from a declined frame is never read
+ 		// as a later frame's.
+@@ -1441,15 +1477,16 @@ namespace GSLsfg
+ 		if (!s_active || !swap_chain || !s_frame_gen)
+ 			return false;
+ 
+-		// Step 2: the swap chain's acquire cache is cleared here, at job
+-		// entry, instead of after the real frame is enqueued (step 5). The
+-		// only reader of the cache is the GS thread's AcquireNextImage,
+-		// which cannot run until this job returns in the current synchronous
+-		// design, so the move is unobservable today — and it is the seam the
+-		// later asynchronous step needs, so that the caller's pre-acquire of
+-		// the next real image does a fresh acquire (new image, rotated
+-		// semaphore slot) instead of reusing this frame's cached result.
+-		swap_chain->ResetImageAcquireResult();
++		// Step 3c: the swap chain's acquire cache is NOT cleared here any
++		// more. Step 2 moved the clear to this entry (from step 5 below);
++		// step 3c moved it once more, into the wrapper on the GS thread,
++		// before the post. The caller's pre-acquire of the next image
++		// follows the post immediately, and a posted job may only start
++		// after it has run — a clear at job entry could then land on the
++		// fresh result and lose the image, or the pre-acquire could beat
++		// the clear and hand back this frame's cached one. The wrapper's
++		// position fixes the order: clear first, pre-acquire after. See
++		// PresentWithGeneration.
+ 
+ 		// Nothing new to interpolate between. Pause menus, boot screens before the GS has any
+ 		// output, and the blank frames a fade produces all land here — inventing motion across
+@@ -1471,11 +1508,23 @@ namespace GSLsfg
+ 		// result the caller acts on (an OUT_OF_DATE, or a SUBOPTIMAL after a surface rotation,
+ 		// feeds its resize request), and it happens exactly on the geometry-change frame —
+ 		// handing it to the presenter queue would drop that result.
++		// Step 3c: the wrapper checks the geometry before posting and returns false itself, so
++		// on the posted path this is a backstop for a change that cannot actually intervene —
++		// geometry only changes on the GS thread, which posts only after the check and drains
++		// jobs before rebuilding. A posted job cannot hand the frame back (the caller was
++		// already told it was taken), so if it ever did fire, it presents the real frame itself
++		// like every other decline and drops the resize hint for one frame. The inline path
++		// (posted == false) keeps the caller's ownership, and with it the result handling.
+ 		if (swap_chain->GetImageWidth() != s_extent.width || swap_chain->GetImageHeight() != s_extent.height)
+ 		{
+ 			s_diag_other++;
+ 			DrainPresenter();
+ 			NoteFramesDisplayed(1, 0);
++			if (posted)
++			{
++				PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++				return true;
++			}
+ 			return false;
+ 		}
+ 
+@@ -1581,9 +1630,10 @@ namespace GSLsfg
+ 			// The last argument must be the size the game was drawn at, not the screen's: the automatic
+ 			// flow scale compares it with the screen so the optical flow runs at about the detail the
+ 			// frame has. The frame just presented is the GS device's current.
+-			VkExtent2D guest_extent = s_extent;
+-			if (const GSTexture* const current = g_gs_device->GetCurrent())
+-				guest_extent = {static_cast<u32>(current->GetWidth()), static_cast<u32>(current->GetHeight())};
++			// Step 3c: guest_extent arrives snapshotted from the GS thread (see
++			// PresentWithGeneration). The worker must not read the GS device's current
++			// texture here: by the time this runs, the GS thread is drawing the next frame,
++			// whose current texture is a different one.
+ 			s_frame_gen->Process(*s_device, cmdbuf, real_image, s_gen_images[0].view, s_extent, s_format,
+ 				guest_extent);
+ 			s_last_run_extent = s_extent;
+@@ -1611,8 +1661,15 @@ namespace GSLsfg
+ 		const size_t acquire_budget = swap_chain->GetExtraAcquirableImages();
+ 		const size_t per_frame_images = std::max<u32>(s_multiplier, 2u) - 1u;
+ 		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
+-		const size_t wanted = s_frame_gen->WantedGenerations(
+-			std::min<size_t>(s_multiplier - 1u, acquire_budget));
++		// Step 3c: `wanted` arrives from the GS thread, which asked the pacer
++		// at post time (see PresentWithGeneration). Plan() reads the interval
++		// between its calls as its input; on the worker it measured job jitter
++		// instead of frame cadence, and one >100ms misread parked generation
++		// in Stabilize for a second, which delayed the next job, which
++		// misread again — the build #29 collapse. The capacity it was given
++		// is the same expression used here before (the extra-acquirable
++		// count is fixed when the chain is built); acquire_budget below is
++		// still read live, for the acquire loop's own bound.
+ 		const size_t available = s_frame_gen->GeneratedFrameCount();
+ 		const size_t generations = std::min(wanted, available);
+ 		if (generations == 0)
+@@ -1639,8 +1696,18 @@ namespace GSLsfg
+ 			// display slot IS the mechanism: presenting two frames per rendered frame means
+ 			// waiting for the second slot.
+ 			u32 image_index = 0;
+-			const VkResult acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
+-				kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
++			VkResult acq;
++			{
++				// Step 3c: the GS thread acquires the next real image at the
++				// end of the same present (the caller's pre-acquire), at the
++				// same time as this can run; vkAcquireNextImageKHR needs the
++				// swap chain externally synchronised, so both sides take
++				// AcquireMutex() around the call. Only the call is locked —
++				// the fence wait below stays outside it.
++				std::lock_guard lock(swap_chain->AcquireMutex());
++				acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
++					kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
++			}
+ 			if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR)
+ 			{
+ 				if (acquired == 0)
+@@ -1830,7 +1897,7 @@ namespace GSLsfg
+ 		s_diag_presented += presented_generated;
+ 
+ 		// 5. The real frame goes out last, after whatever generated frames made it.
+-		// (Step 2: ResetImageAcquireResult moved to job entry; see above.)
++		// (The acquire cache is cleared in the wrapper, before the post; see above.)
+ 		if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[acquired], real_index}))
+ 		{
+ 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+@@ -1844,29 +1911,75 @@ namespace GSLsfg
+ 	bool PresentWithGeneration(
+ 		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
+ 	{
+-		// Step 1 (see the step worker above): run the body on the worker
+-		// thread and wait for it. Everything the body does — recording,
+-		// submits, acquires, presents via the presenter thread — happens in
+-		// exactly the same order as the in-line build; only the executing
+-		// thread differs.
++		// Step 3c: the post is asynchronous from here on. This returns as
++		// soon as the frame has been handed to the step worker, and the
++		// generation overlaps the GS thread's work on the next frame (its
++		// recording, and the caller's pre-acquire at the end of this
++		// present). The depth is exactly one job: wait here, before
++		// touching anything the previous job reads, until it has finished.
++		// Every snapshot below — the swap chain image, the slot and its
++		// overlay, the guest extent, the pacer's answer — is taken after
++		// this gate, on the GS thread, for the reason steps 2 and 3a took
++		// theirs here: once a job is posted, the worker owns the state
++		// until the next gate. (Steps 1-3b posted the same job and then
++		// waited for it; the wait is the only thing that moved.)
++		WaitForStepJobComplete();
++
++		// The declines that stay synchronous. A posted job's result is
++		// invisible to the caller, so anything that must return false has
++		// to be decided here, before the post. Frame generation is not
++		// running (or there is no swap chain to present into): the
++		// caller's ordinary path owns the frame, including the
++		// acquire-cache reset, which its path performs itself. (The impl
++		// repeats the check as a backstop for its inline path.)
++		if (!s_active || !swap_chain || !s_frame_gen)
++			return false;
++
++		// Step 3c: the swap chain's acquire cache is cleared here, on the
++		// GS thread, instead of at job entry (where step 2 put it). The
++		// caller's pre-acquire of the next image follows this return
++		// immediately, and a posted job may only start after it has run —
++		// a clear at job entry could land after the pre-acquire and lose
++		// the fresh image, and a pre-acquire that beat the clear would
++		// hand back this frame's cached image and its un-rotated
++		// semaphore slot. From here the order is fixed: clear first, the
++		// caller's pre-acquire after, and the job's own acquires
++		// serialised against it by VKSwapChain::AcquireMutex().
++		swap_chain->ResetImageAcquireResult();
++
++		// The resize-transient frame stays the caller's as well (step
++		// 3b): its present result feeds the caller's resize request, which
++		// a posted job could never report back. Checking here loses
++		// nothing — the geometry only changes on this thread, with jobs
++		// drained (WaitForPendingJob at the top of DoBeginPresent) — and
++		// the impl keeps a self-present backstop for the posted case
++		// regardless. The bookkeeping matches what the impl did on this
++		// path, and it runs after the gate, so the counters it touches
++		// are not racing the previous job.
++		if (swap_chain->GetImageWidth() != s_extent.width || swap_chain->GetImageHeight() != s_extent.height)
++		{
++			s_diag_other++;
++			DrainPresenter();
++			NoteFramesDisplayed(1, 0);
++			return false;
++		}
++
+ 		// Step 2: snapshot the frame's swap chain image here, on the GS
+ 		// thread, before posting. The GS thread has submitted this frame
+ 		// into the current image and has not acquired the next one yet, so
+ 		// this is the frame's image by construction; the worker must not
+ 		// re-read it later (see PresentWithGenerationImpl). The values are
+-		// identical to what the impl used to read, so this changes nothing
+-		// today.
+-		const u32 real_index = swap_chain ? swap_chain->GetCurrentImageIndex() : 0;
+-		const VkImage real_image = swap_chain ? swap_chain->GetImage(real_index) : VK_NULL_HANDLE;
++		// identical to what the impl used to read.
++		const u32 real_index = swap_chain->GetCurrentImageIndex();
++		const VkImage real_image = swap_chain->GetImage(real_index);
+ 		// Step 3a: read the ImGui overlay on the GS thread, before posting, into this
+ 		// frame's slot (see PrepareOverlay). The worker must not read ImGui draw data:
+ 		// once posting stops waiting, the GS thread draws the next frame's overlay while
+-		// the worker is still running. Today the GS thread waits for the job, so this runs
+-		// at exactly the moment the worker used to run it, on the same thread the overlay
+-		// was drawn on — only the executing thread changes.
++		// the worker is still running. This runs on the thread the overlay was drawn
++		// on, at the moment the worker used to run it.
+ 		// The slot is this frame's by the same arithmetic the impl used (s_frame_index
+-		// only moves inside the impl, after a successful submit, and the GS thread waits
+-		// for each job). PrepareOverlay writes the slot's overlay buffers, which
++		// only moves inside the impl, after a successful submit — and the gate above
++		// has just waited for the previous job, so the value is settled). PrepareOverlay writes the slot's overlay buffers, which
+ 		// ReserveOverlayBuffer only allows once the slot's fence has signalled, so wait
+ 		// for it here first — the same 200ms bound as the slot wait in the impl. If it
+ 		// has not signalled, leave the buffers alone and take the finished-screen path
+@@ -1886,24 +1999,65 @@ namespace GSLsfg
+ 				overlay_ok = fence_done && PrepareOverlay(slot);
+ 			}
+ 		}
++		// Step 3c: the guest extent the finished-screen path feeds the
++		// chain, snapshotted here like the rest. The worker must not read
++		// the GS device's current texture: by the time the job runs, the
++		// GS thread is drawing the next frame, whose current texture is a
++		// different one. The value is the one the impl used to read — this
++		// frame's rendering is what is current at post time.
++		VkExtent2D guest_extent = s_extent;
++		if (const GSTexture* const current = g_gs_device->GetCurrent())
++			guest_extent = {static_cast<u32>(current->GetWidth()), static_cast<u32>(current->GetHeight())};
++
++		// Step 3c: ask the pacer here, on the GS thread. Plan() reads the
++		// interval between its calls as its input, so it has to be called
++		// at present cadence; on the worker it measured job jitter instead
++		// (one >100ms misread parks generation in Stabilize for a second,
++		// which delays the next job, which misreads again — build #29's
++		// collapse, and the reason the old decoupled patch moved this
++		// same call to its enqueue). It is fed on exactly the frames that
++		// would have reached the call inside the impl: new content, and
++		// generation images ready. The two declines above return before
++		// this; the job-internal ones (slot wait, begin failure) can
++		// still decline after the pacer has been fed — one extra sample
++		// on rare failure frames, where the impl used not to feed it.
++		// The capacity is the same expression the impl used; the
++		// extra-acquirable count is fixed when the chain is built. One
++		// consequence to be aware of: Process() inside the job now reads
++		// the plan this call just made, where it used to read the
++		// previous frame's — the plan a frame is generated under is one
++		// frame fresher, nothing more.
++		const size_t wanted = (frame_has_new_content && !s_gen_images.empty()) ?
++			s_frame_gen->WantedGenerations(
++				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages())) :
++			0;
++
+ 		if (!EnsureStepWorker())
+ 		{
++			// The worker could not start: run in line, synchronously, and
++			// keep the synchronous contract — the impl's result IS the
++			// answer here, including a false from its resize backstop.
+ 			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
+-				real_index, real_image, slot_index, overlay_ok);
++				real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, false);
+ 		}
+ 		{
+ 			std::lock_guard lock(s_step_mutex);
+ 			s_step_done = false;
+ 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
+-				real_image, slot_index, overlay_ok] {
++				real_image, slot_index, overlay_ok, wanted, guest_extent] {
+ 				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
+-					real_index, real_image, slot_index, overlay_ok);
++					real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, true);
+ 			};
+ 		}
+ 		s_step_cv.notify_all();
+-		std::unique_lock lock(s_step_mutex);
+-		s_step_cv.wait(lock, [] { return s_step_done; });
+-		return s_step_result;
++		// Step 3c: no wait for the result. Every path through the impl
++		// presents the frame it was given — generation, or a step 3b
++		// self-present on a decline — so a posted frame is taken by
++		// construction and the answer is always true. (s_step_result is
++		// still written by the worker; nothing reads it any more. The
++		// next gate, WaitForPendingJob, or Shutdown's drain waits for
++		// the job itself.)
++		return true;
+ 	}
+ } // namespace GSLsfg
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+index edda144..0afec1f 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+@@ -115,6 +115,17 @@ namespace GSLsfg
+ 	/// swapchain it was initialised against is destroyed.
+ 	void Shutdown();
+ 
++	/// Wait until the generation job posted by the previous
++	/// PresentWithGeneration() has finished. Since step 3c that call returns
++	/// without waiting, so a job can still be running when the next present
++	/// begins; anything that shuts frame generation down, reinitialises it,
++	/// or rebuilds the swap chain must call this first, or the job would be
++	/// left using state that is being destroyed under it. GSDeviceVK calls
++	/// it at the top of UpdateFrameGeneration(), which is where all three
++	/// happen. A no-op when nothing is outstanding (and in builds without
++	/// LSFG).
++	void WaitForPendingJob();
++
+ 	/// True while a successful Initialize() is in effect.
+ 	bool IsActive();
+ 
+@@ -139,23 +150,31 @@ namespace GSLsfg
+ 	/// history is dropped when it is false, so the pair either side of the gap is never stitched
+ 	/// together into one bogus in-between frame.
+ 	///
+-	/// Returns true when this call took the frame: the real frame was presented exactly once
+-	/// (with any generated frames ahead of it) and `render_finished` was consumed exactly once.
++	/// Returns true when this call took the frame: the real frame is presented exactly once
++	/// (with any generated frames ahead of it) and `render_finished` is consumed exactly once.
+ 	/// That includes the paths where generation itself was declined (no new content, no
+ 	/// generated images, a slot wait, begin/end or submit failure): since step 3b those present
+ 	/// the real frame themselves, through the presenter queue, instead of handing it back.
++	/// Since step 3c the work runs on a worker thread and this call returns as soon as the
++	/// frame has been handed over, so at return the presents may still be in flight — they
++	/// are guaranteed, in order, exactly once each, and the next PresentWithGeneration()
++	/// (or WaitForPendingJob(), or Shutdown()) waits for the job before anything that
++	/// could disturb it.
+ 	///
+ 	/// Returns false only when frame generation did not take the frame at all — it is not
+-	/// active, or the swap chain's geometry changed under it (the resize-transient frame,
+-	/// whose present result the caller's resize handling consumes). In that case NOTHING was
+-	/// presented or consumed and the caller must fall through to its ordinary present path.
++	/// active, or the swap chain's geometry no longer matches (the resize-transient frame,
++	/// whose present result the caller's resize handling consumes; checked before posting,
++	/// for that reason). In that case NOTHING was presented or consumed and the caller must
++	/// fall through to its ordinary present path.
+ 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
+ 		bool frame_has_new_content);
+ 
+ 	/// Accumulates caller-side frame timings (milliseconds per call) into the
+-	/// LSFG diag window: the render submit, PresentWithGeneration as a whole,
+-	/// the swap chain acquire that follows it, and command-buffer fence
+-	/// waits. Reported by the "LSFG caller:" diag line.
++	/// LSFG diag window: the render submit, PresentWithGeneration (since
++	/// step 3c: the depth-1 gate plus the post — the generation itself runs
++	/// on the worker and is not in this number), the swap chain acquire that
++	/// follows it, and command-buffer fence waits. Reported by the
++	/// "LSFG caller:" diag line.
+ 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
+ 
+ 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 58e7b4b..49b9f69 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -3121,15 +3121,30 @@ void GSDeviceVK::SubmitSpinCommand(u32 index, u32 cycles)
+ 		submit_info.pWaitSemaphores = &resources.semaphore;
+ 		submit_info.pWaitDstStageMask = sema_waits;
+ 	}
+-	// Step 3a (LSFG): deliberately NOT under the graphics-queue submit mutex. This submit
+-	// runs on the GS thread only, in program order right after SubmitCommandBuffer's own
+-	// submit above, so it is already serialised against it; the step worker never submits
+-	// to the spin queue. Note the selector prefers a distinct queue for spinning (an async
+-	// compute family, else queue index 1 in the graphics family) and only aliases the
+-	// graphics queue itself when the family has a single queue (m_spin_queue_is_graphics_queue):
+-	// if that aliasing holds on a device, the asynchronous step must bring this submit
+-	// under the mutex too, or confirm spinning does not run on that path.
+-	vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
++	// Step 3a (LSFG): this submit was deliberately left outside the
++	// graphics-queue submit mutex while posting was synchronous — it runs
++	// on the GS thread only, in program order right after
++	// SubmitCommandBuffer's own submit, so it was already serialised
++	// against it, and the step worker never submits to the spin queue.
++	// The selector prefers a distinct queue for spinning (an async
++	// compute family, else queue index 1 in the graphics family) and only
++	// aliases the graphics queue itself when the family has a single
++	// queue (m_spin_queue_is_graphics_queue) — the case on a
++	// single-queue device such as MoltenVK's. Since step 3c a generation
++	// job can be running when an out-of-turn SubmitCommandBuffer reaches
++	// this submit, so when the queues alias it takes the same mutex as
++	// every other graphics-queue submit; when they do not, nothing
++	// changes. SubmitCommandBuffer's own lock is already released by
++	// here (it is scoped to its submit), so this cannot nest.
++	if (m_spin_queue_is_graphics_queue)
++	{
++		std::lock_guard lock(GSLsfg::GetGraphicsQueueSubmitMutex());
++		vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
++	}
++	else
++	{
++		vkQueueSubmit(m_spin_queue, 1, &submit_info, resources.fence);
++	}
+ 	resources.in_progress = true;
+ 	resources.cycles = cycles;
+ }
+@@ -3645,6 +3660,17 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
+ 
+ void GSDeviceVK::UpdateFrameGeneration()
+ {
++	// Step 3c (LSFG): a generation job from the previous frame may still be
++	// running on the step worker. Everything below can shut frame generation
++	// down, bring it back up against a rebuilt chain, or rebuild the swap
++	// chain itself — all of which destroy state the job is using — so wait
++	// for the job to finish first. This is the top of every present, before
++	// the acquire; the resize handling later in DoBeginPresent is covered
++	// by the same wait, because no job can be posted between here and there
++	// (posting happens in EndPresent's SubmitCommandBuffer). A no-op when
++	// nothing is outstanding, and in builds without LSFG.
++	GSLsfg::WaitForPendingJob();
++
+ 	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
+ 	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
+ 	// the swapchain geometry actually changed. The path goes in first because availability is partly
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+index 395c0e5..67ab37c 100644
+--- a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+@@ -1169,9 +1169,17 @@ VkResult VKSwapChain::AcquireNextImage()
+ 	// 2 s is orders of magnitude beyond any legitimate acquire (a stalled compositor is tens of
+ 	// ms), so this cannot trip during normal rendering.
+ 	static constexpr u64 ACQUIRE_TIMEOUT_NS = 2'000'000'000ull;
+-	VkResult res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
+-		ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
+-		&m_current_image);
++	VkResult res;
++	{
++		// Frame generation acquires its generated frames' images from its
++		// worker thread (GSLsfg) at the same time as this can run on the GS
++		// thread; vkAcquireNextImageKHR needs the swap chain externally
++		// synchronised, so both sides take AcquireMutex() around the call.
++		std::lock_guard lock(m_acquire_mutex);
++		res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain,
++			ACQUIRE_TIMEOUT_NS, m_semaphores[m_current_semaphore].available_semaphore, VK_NULL_HANDLE,
++			&m_current_image);
++	}
+ 	if (stats)
+ 	{
+ 		const double elapsed_ms =
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.h b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.h
+index 001e336..081eb69 100644
+--- a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.h
++++ b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.h
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <vector>
+ 
+@@ -126,6 +127,14 @@ public:
+ 	void ReleaseCurrentImage();
+ 	void ResetImageAcquireResult();
+ 
++	/// Serialises vkAcquireNextImageKHR calls on this chain. Since LSFG step
++	/// 3c, frame generation acquires its extra images from its worker thread
++	/// while the GS thread acquires the next real image at the end of the
++	/// same present, and the Vulkan call needs the swap chain externally
++	/// synchronised. The lock covers only the call itself, never a wait on
++	/// what it returns.
++	std::mutex& AcquireMutex() { return m_acquire_mutex; }
++
+ 	bool RecreateSurface(const WindowInfo& new_wi);
+ 	bool ResizeSwapChain(u32 new_width = 0, u32 new_height = 0, float new_scale = 1.0f);
+ 
+@@ -179,4 +188,6 @@ private:
+ 
+ 	std::optional<VkResult> m_image_acquire_result;
+ 	std::optional<bool> m_exclusive_fullscreen_control;
++
++	std::mutex m_acquire_mutex;
+ };

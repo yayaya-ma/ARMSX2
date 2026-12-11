@@ -115,6 +115,17 @@ namespace GSLsfg
 	/// swapchain it was initialised against is destroyed.
 	void Shutdown();
 
+	/// Wait until the generation job posted by the previous
+	/// PresentWithGeneration() has finished. Since step 3c that call returns
+	/// without waiting, so a job can still be running when the next present
+	/// begins; anything that shuts frame generation down, reinitialises it,
+	/// or rebuilds the swap chain must call this first, or the job would be
+	/// left using state that is being destroyed under it. GSDeviceVK calls
+	/// it at the top of UpdateFrameGeneration(), which is where all three
+	/// happen. A no-op when nothing is outstanding (and in builds without
+	/// LSFG).
+	void WaitForPendingJob();
+
 	/// True while a successful Initialize() is in effect.
 	bool IsActive();
 
@@ -139,23 +150,31 @@ namespace GSLsfg
 	/// history is dropped when it is false, so the pair either side of the gap is never stitched
 	/// together into one bogus in-between frame.
 	///
-	/// Returns true when this call took the frame: the real frame was presented exactly once
-	/// (with any generated frames ahead of it) and `render_finished` was consumed exactly once.
+	/// Returns true when this call took the frame: the real frame is presented exactly once
+	/// (with any generated frames ahead of it) and `render_finished` is consumed exactly once.
 	/// That includes the paths where generation itself was declined (no new content, no
 	/// generated images, a slot wait, begin/end or submit failure): since step 3b those present
 	/// the real frame themselves, through the presenter queue, instead of handing it back.
+	/// Since step 3c the work runs on a worker thread and this call returns as soon as the
+	/// frame has been handed over, so at return the presents may still be in flight — they
+	/// are guaranteed, in order, exactly once each, and the next PresentWithGeneration()
+	/// (or WaitForPendingJob(), or Shutdown()) waits for the job before anything that
+	/// could disturb it.
 	///
 	/// Returns false only when frame generation did not take the frame at all — it is not
-	/// active, or the swap chain's geometry changed under it (the resize-transient frame,
-	/// whose present result the caller's resize handling consumes). In that case NOTHING was
-	/// presented or consumed and the caller must fall through to its ordinary present path.
+	/// active, or the swap chain's geometry no longer matches (the resize-transient frame,
+	/// whose present result the caller's resize handling consumes; checked before posting,
+	/// for that reason). In that case NOTHING was presented or consumed and the caller must
+	/// fall through to its ordinary present path.
 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
 		bool frame_has_new_content);
 
 	/// Accumulates caller-side frame timings (milliseconds per call) into the
-	/// LSFG diag window: the render submit, PresentWithGeneration as a whole,
-	/// the swap chain acquire that follows it, and command-buffer fence
-	/// waits. Reported by the "LSFG caller:" diag line.
+	/// LSFG diag window: the render submit, PresentWithGeneration (since
+	/// step 3c: the depth-1 gate plus the post — the generation itself runs
+	/// on the worker and is not in this number), the swap chain acquire that
+	/// follows it, and command-buffer fence waits. Reported by the
+	/// "LSFG caller:" diag line.
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
 
 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
