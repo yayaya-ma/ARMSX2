@@ -388,14 +388,6 @@ namespace GSLsfg
 		struct FrameSlot
 		{
 			VkCommandBuffer cmd = VK_NULL_HANDLE;
-			/// Step 3g: the copies into the acquired swap chain images,
-			/// recorded apart from `cmd` and submitted by the presenter
-			/// thread just before the first generated present (see the
-			/// submit section of PresentWithGenerationImpl).
-			VkCommandBuffer copy_cmd = VK_NULL_HANDLE;
-			/// Signalled by this slot's generation submit and waited on by
-			/// its copy submit. Created with the done_sems below.
-			VkSemaphore gen_sem = VK_NULL_HANDLE;
 			VkFence fence = VK_NULL_HANDLE;
 			/// ★ A FENCE, not a semaphore, for the extra acquires.
 			///
@@ -482,9 +474,6 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_cacq_ns{0};   // caller: the pre-acquire after the present
 		std::atomic<u64> s_diag_fence_ns{0};  // caller: command-buffer fence waits
 		std::atomic<u64> s_diag_pres_max_ns{0}; // presenter thread: longest single vkQueuePresentKHR
-		std::atomic<u64> s_diag_psub_ns{0};     // presenter thread: generation copy submits (step 3g), total
-		std::atomic<u64> s_diag_psub_max_ns{0}; // presenter thread: longest single copy submit
-		std::atomic<u32> s_diag_psub_long{0};   // presenter thread: copy submits over 100 ms
 		// Step 3e: the segments the older lines could not see. The job and
 		// gacq counters are written by the step worker only (like the waits
 		// above); the path counters are written by the GS thread through
@@ -579,13 +568,8 @@ namespace GSLsfg
 				// SubmitCommandBuffer call (submit above is only the
 				// vkQueueSubmit inside it). Totals are per window, like the
 				// caller line; the maxes and the average are per call.
-				// Step 3g: psub / psubmax are the presenter thread's copy
-				// submits (total / longest); plong counts the ones over
-				// 100 ms — the long drawable waits that used to land in
-				// jobmax when the worker submitted the copies itself.
 				Console.WriteLn("LSFG path: presmax=%.2fms jobavg=%.2fms jobmax=%.2fms jobn=%u "
-								"gacq=%llums gacqmax=%.2fms begin=%llums ufg=%llums bacq=%llums rec=%llums submitfn=%llums "
-								"psub=%llums psubmax=%.2fms plong=%u.",
+								"gacq=%llums gacqmax=%.2fms begin=%llums ufg=%llums bacq=%llums rec=%llums submitfn=%llums.",
 					static_cast<double>(s_diag_pres_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 					s_diag_job_count ? static_cast<double>(s_diag_job_ns) / static_cast<double>(s_diag_job_count) / 1e6 : 0.0,
 					static_cast<double>(s_diag_job_max_ns) / 1e6, s_diag_job_count,
@@ -595,10 +579,7 @@ namespace GSLsfg
 					static_cast<unsigned long long>(s_diag_ufg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_bacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_rec_ns.exchange(0, std::memory_order_relaxed) / 1000000),
-					static_cast<unsigned long long>(s_diag_submitfn_ns.exchange(0, std::memory_order_relaxed) / 1000000),
-					static_cast<unsigned long long>(s_diag_psub_ns.exchange(0, std::memory_order_relaxed) / 1000000),
-					static_cast<double>(s_diag_psub_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
-					s_diag_psub_long.exchange(0, std::memory_order_relaxed));
+					static_cast<unsigned long long>(s_diag_submitfn_ns.exchange(0, std::memory_order_relaxed) / 1000000));
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
@@ -841,8 +822,6 @@ namespace GSLsfg
 					if (sem != VK_NULL_HANDLE)
 						vkDestroySemaphore(s_vk_device, sem, nullptr);
 				}
-				if (slot.gen_sem != VK_NULL_HANDLE)
-					vkDestroySemaphore(s_vk_device, slot.gen_sem, nullptr);
 				if (slot.fence != VK_NULL_HANDLE)
 					vkDestroyFence(s_vk_device, slot.fence, nullptr);
 			}
@@ -888,11 +867,6 @@ namespace GSLsfg
 					nullptr, s_cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
 				if (vkAllocateCommandBuffers(s_vk_device, &cmd_ai, &slot.cmd) != VK_SUCCESS)
 					return false;
-				// Step 3g: the slot's second buffer, for the swap chain
-				// copies the presenter submits. Freed with the pool, like
-				// the first.
-				if (vkAllocateCommandBuffers(s_vk_device, &cmd_ai, &slot.copy_cmd) != VK_SUCCESS)
-					return false;
 				// Created UNSIGNALLED, with `submitted` false — the first use must not wait on a
 				// fence that has never been submitted, which would block forever.
 				if (vkCreateFence(s_vk_device, &fence_ci, nullptr, &slot.fence) != VK_SUCCESS)
@@ -907,8 +881,6 @@ namespace GSLsfg
 					if (vkCreateSemaphore(s_vk_device, &sem_ci, nullptr, &sem) != VK_SUCCESS)
 						return false;
 				}
-				if (vkCreateSemaphore(s_vk_device, &sem_ci, nullptr, &slot.gen_sem) != VK_SUCCESS)
-					return false;
 			}
 
 			// One generation image per slot, per interpolated frame. Per-SLOT is what makes reuse
@@ -1291,26 +1263,11 @@ namespace GSLsfg
 	// a queued job's semaphore is always signalled or in flight. Shutdown
 	// drains the queue by presenting everything left before joining, which
 	// keeps every done-semaphore signal consumed exactly once.
-	// Step 3g: the first generated present of a frame is the one exception
-	// to "enqueued after the signalling submit" — it CARRIES that submit
-	// (the swap chain copies) and the presenter issues it immediately
-	// before the present, on this same thread and in this same order, so
-	// the invariant above is unchanged in substance.
 	struct PresentJob
 	{
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		VkSemaphore wait_sem = VK_NULL_HANDLE;
 		u32 image_index = 0;
-		// Step 3g: the generation copy submit this present carries, or
-		// VK_NULL_HANDLE. copy_wait_sem is signalled by the frame's
-		// generation submit; copy_signal_sems are the generated presents'
-		// done semaphores (this present's wait_sem among them);
-		// copy_fence is the frame slot's fence.
-		VkCommandBuffer copy_cmd = VK_NULL_HANDLE;
-		VkSemaphore copy_wait_sem = VK_NULL_HANDLE;
-		VkFence copy_fence = VK_NULL_HANDLE;
-		std::array<VkSemaphore, VideoCore::FrameGen::MAX_GENERATIONS> copy_signal_sems = {};
-		u32 copy_signal_count = 0;
 	};
 
 	std::thread s_presenter_thread;
@@ -1340,61 +1297,6 @@ namespace GSLsfg
 				s_presenter_queue.pop_front();
 				s_presenter_busy = true;
 				s_presenter_drained_cv.notify_all();
-			}
-			// Step 3g: a carrier job first issues the generation copy
-			// submit it brought with it. This is the one call in the
-			// present path that can wait on the compositor: on MoltenVK,
-			// vkQueueSubmit encodes synchronously, and encoding a copy
-			// into a swap chain image fetches that image's
-			// CAMetalDrawable, which blocks until the compositor
-			// releases one (on device: usually about a refresh,
-			// occasionally about a second). It runs here, on the thread
-			// whose whole job is presentation waits, instead of on the
-			// step worker — whose completion the GS thread's depth-1
-			// gate waits for, and whose stalls used to stretch the
-			// pacer's call interval past its Stabilize threshold.
-			// Timed as psub in the LSFG path line.
-			if (job.copy_cmd != VK_NULL_HANDLE)
-			{
-				const VkPipelineStageFlags copy_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-				VkSubmitInfo copy_submit = {};
-				copy_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-				copy_submit.waitSemaphoreCount = 1;
-				copy_submit.pWaitSemaphores = &job.copy_wait_sem;
-				copy_submit.pWaitDstStageMask = &copy_stage;
-				copy_submit.commandBufferCount = 1;
-				copy_submit.pCommandBuffers = &job.copy_cmd;
-				copy_submit.signalSemaphoreCount = job.copy_signal_count;
-				copy_submit.pSignalSemaphores = job.copy_signal_sems.data();
-				const u64 psub_start = DiagNowNs();
-				VkResult submit_res;
-				{
-					std::lock_guard lock(GetGraphicsQueueSubmitMutex());
-					submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &copy_submit,
-						job.copy_fence);
-				}
-				const u64 psub_ns = DiagNowNs() - psub_start;
-				s_diag_psub_ns.fetch_add(psub_ns, std::memory_order_relaxed);
-				DiagUpdateMax(s_diag_psub_max_ns, psub_ns);
-				if (psub_ns > 100ull * 1000 * 1000)
-					s_diag_psub_long.fetch_add(1, std::memory_order_relaxed);
-				if (submit_res != VK_SUCCESS)
-				{
-					Console.Warning("LSFG presenter: generation copy submit failed (%d); re-signalling "
-									"its semaphores with an empty submit.",
-						static_cast<int>(submit_res));
-					// The generated presents behind this one wait on the
-					// semaphores this submit was to signal. Signal them
-					// with an empty submit so those presents still go out
-					// (with whatever the images already hold) instead of
-					// waiting on a signal that will never come.
-					VkSubmitInfo signal_only = {};
-					signal_only.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					signal_only.signalSemaphoreCount = job.copy_signal_count;
-					signal_only.pSignalSemaphores = job.copy_signal_sems.data();
-					std::lock_guard lock(GetGraphicsQueueSubmitMutex());
-					vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &signal_only, job.copy_fence);
-				}
 			}
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
@@ -1496,9 +1398,7 @@ namespace GSLsfg
 	// it was landed while the GS thread still waited for the job before it could submit
 	// again, so the two submits could never overlap and the lock was uncontended. Since
 	// step 3f the GS thread no longer waits first, the submits genuinely overlap, and
-	// this lock is what makes that safe. Step 3g added a third submitter, the
-	// presenter (the generation copy submit, in PresenterLoop), on the same terms:
-	// each thread locks it only around its own submit. Never held across the
+	// this lock is what makes that safe. Never held across the
 	// step wait (the GS thread locks it only around its own submit, the worker only around
 	// its own), so it cannot deadlock against s_step_mutex.
 	std::mutex s_graphics_queue_submit_mutex;
@@ -1890,22 +1790,12 @@ namespace GSLsfg
 		}
 
 		// 2. Acquire a swap chain image per generated frame and record its generation pass. The
-		//    generation itself is recorded into the slot's buffer above; the copies into the
-		//    acquired images go into the slot's copy buffer, for the submit the presenter
-		//    issues (step 3g — see the submit section below).
-		// Step 3g: begin the copy buffer here. If even that fails, the
-		// frame goes out ungenerated, accounted like a failed first
-		// acquire (acquired stays 0).
-		bool copy_ready = false;
-		if (generations > 0)
-		{
-			vkResetCommandBuffer(slot.copy_cmd, 0);
-			copy_ready = vkBeginCommandBuffer(slot.copy_cmd, &begin) == VK_SUCCESS;
-		}
+		//    acquires happen BEFORE the single submit below because that submit has to wait on
+		//    every acquire semaphore at once.
 		u32 acquired_index[VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		size_t acquired = 0;
 		const u64 genloop_start = DiagNowNs();
-		for (size_t i = 0; i < generations && i < acquire_budget && i < VideoCore::FrameGen::MAX_GENERATIONS && copy_ready; i++)
+		for (size_t i = 0; i < generations && i < acquire_budget && i < VideoCore::FrameGen::MAX_GENERATIONS; i++)
 		{
 			// ★ Bounded, but NOT zero. A zero timeout looks right — an interpolated frame is a
 			// bonus, so why stall for one — and it silently disables the entire feature: under
@@ -1957,16 +1847,10 @@ namespace GSLsfg
 			s_frame_gen->GenerateInto(*s_device, cmdbuf, *gen.image, gen.view, i);
 			// The pass leaves our image in GENERAL. Copy it into the acquired swap chain image,
 			// then hand that back to the presentation engine.
-			// Step 3g: everything from here to the end of the iteration
-			// is recorded into the COPY buffer, not the generation one:
-			// these are the only commands in the frame that write into a
-			// swap chain image, and submitting them is the call that can
-			// wait for a drawable (see the submit section below). The
-			// generation submit orders them with its gen_sem signal.
 			VkImage dst = swap_chain->GetImage(image_index);
-			TransitionImage(slot.copy_cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL,
+			TransitionImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-			TransitionImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
+			TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 			if (game_res)
@@ -1982,8 +1866,8 @@ namespace GSLsfg
 				{
 					const VkClearColorValue black = {};
 					const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-					vkCmdClearColorImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-					TransitionImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					vkCmdClearColorImage(slot.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+					TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 				}
 				if (x1 > x0 && y1 > y0)
@@ -1994,7 +1878,7 @@ namespace GSLsfg
 					blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 					blit.dstOffsets[0] = {x0, y0, 0};
 					blit.dstOffsets[1] = {x1, y1, 1};
-					vkCmdBlitImage(slot.copy_cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+					vkCmdBlitImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
 						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, draw_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 				}
 			}
@@ -2004,7 +1888,7 @@ namespace GSLsfg
 				region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 				region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 				region.extent = {s_extent.width, s_extent.height, 1};
-				vkCmdCopyImage(slot.copy_cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+				vkCmdCopyImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 			}
 
@@ -2013,33 +1897,22 @@ namespace GSLsfg
 												 VK_NULL_HANDLE;
 			if (overlay_fb != VK_NULL_HANDLE)
 			{
-				TransitionImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 					VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 					VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-				DrawOverlay(slot.copy_cmd, overlay_fb, slot);
-				TransitionImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				DrawOverlay(slot.cmd, overlay_fb, slot);
+				TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 					VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
 			}
 			else
 			{
-				TransitionImage(slot.copy_cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 					VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
 			}
 
 			acquired_index[acquired++] = image_index;
 		}
 		s_diag_genloop_ns += DiagNowNs() - genloop_start;
-
-		// Step 3g: close the copy buffer. If ending it fails, this
-		// frame's generated frames are lost — drop `acquired` to 0 and
-		// the frame goes out exactly as if every acquire had failed:
-		// the generation submit still runs and the real frame is
-		// presented on it. (The acquired images are simply never
-		// presented, the same abandonment the end-of-buffer failure
-		// path below has always allowed.) The buffer itself is reset
-		// at its next begin.
-		if (copy_ready && acquired > 0 && vkEndCommandBuffer(slot.copy_cmd) != VK_SUCCESS)
-			acquired = 0;
 
 		// Only the finished-screen path borrowed the real image.
 		if (!game_res)
@@ -2064,64 +1937,36 @@ namespace GSLsfg
 			return true;
 		}
 
-		// 3. The generation submit. It waits on the caller's render-finished semaphore
-		//    (the acquires were fence-waited on the CPU above) and signals the real
-		//    frame's done semaphore — plus, when there are generated frames, the
-		//    slot's gen_sem, which orders the copy submit behind it.
-		//
-		//    Step 3g: until now this was the frame's ONLY submit and it also
-		//    carried the copies into the acquired swap chain images. That is
-		//    where the ~1s job stalls lived (step 3f session: jobmax
-		//    1018–1026 ms in several windows, with every timed in-job wait —
-		//    slot, genloop, gacq, enq — at ~0 for the whole window): on
-		//    MoltenVK vkQueueSubmit encodes synchronously on the calling
-		//    thread, and encoding a copy/blit into a presentable image
-		//    fetches its CAMetalDrawable (MVKPresentableSwapchainImage::
-		//    getCAMetalDrawable — the same call this app's step 3d crash
-		//    stack shows inside a submit), which blocks until the
-		//    compositor releases a drawable: about a refresh when one is
-		//    nearly free (the clean windows' jobmax of ~8.5 ms), about a
-		//    second when the pool is drained. vkAcquireNextImageKHR never
-		//    sees it — the drawable is materialised lazily at first use,
-		//    which is why the 50 ms acquire timeout could not act as the
-		//    "no image, decline" decision point. So the copies moved to
-		//    their own submit, issued by the presenter (whose latency
-		//    nothing waits on) just before the first generated present;
-		//    this submit touches no swap chain image's contents and its
-		//    encode cannot wait for a drawable.
-		VkSemaphore wait_sems[1] = {render_finished};
-		VkPipelineStageFlags wait_stages[1] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
-		VkSemaphore signal_sems[2] = {};
-		u32 signal_count = 0;
-		if (acquired > 0)
-			signal_sems[signal_count++] = slot.gen_sem;
-		signal_sems[signal_count++] = slot.done_sems[acquired];
+		// 3. ONE submit. It waits on the caller's render-finished semaphore plus every acquire,
+		//    and signals one semaphore per present that follows — see the note by s_cmd_pool for
+		//    why this is not a submit per frame.
+		VkSemaphore wait_sems[1 + VideoCore::FrameGen::MAX_GENERATIONS] = {};
+		VkPipelineStageFlags wait_stages[1 + VideoCore::FrameGen::MAX_GENERATIONS] = {};
+		u32 wait_count = 0;
+		wait_sems[wait_count] = render_finished;
+		wait_stages[wait_count++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+		const u32 signal_count = static_cast<u32>(acquired) + 1u;
 		VkSubmitInfo submit = {};
 		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-		submit.waitSemaphoreCount = 1;
+		submit.waitSemaphoreCount = wait_count;
 		submit.pWaitSemaphores = wait_sems;
 		submit.pWaitDstStageMask = wait_stages;
 		submit.commandBufferCount = 1;
 		submit.pCommandBuffers = &slot.cmd;
 		submit.signalSemaphoreCount = signal_count;
-		submit.pSignalSemaphores = signal_sems;
+		submit.pSignalSemaphores = slot.done_sems.data();
 
 		// The fence is what lets this slot be reused safely N frames from now.
-		// With generated frames it rides the copy submit — the later of the
-		// two, and the one that finishes with the slot's images — and the
-		// presenter submits it in queue order well before this slot cycles
-		// back; without them it stays here.
 		// Step 3a: the graphics queue needs external synchronisation, so this submit is
 		// serialised against the GS thread's submit in GSDeviceVK::SubmitCommandBuffer
 		// with the shared mutex (see GetGraphicsQueueSubmitMutex). Since step 3f the
 		// GS thread submits the next frame while this runs, so the lock now contends —
-		// that contention is the overlap working as intended. (The presenter's
-		// copy submit takes the same mutex, in PresenterLoop.)
+		// that contention is the overlap working as intended.
 		VkResult submit_res;
 		{
 			std::lock_guard lock(s_graphics_queue_submit_mutex);
-			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit,
-				acquired > 0 ? VK_NULL_HANDLE : slot.fence);
+			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence);
 		}
 		if (submit_res != VK_SUCCESS)
 		{
@@ -2152,46 +1997,12 @@ namespace GSLsfg
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
-			PresentJob present_job{swap_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]};
-			if (i == 0)
-			{
-				// Step 3g: the first generated present carries the copy
-				// submit. The presenter issues it immediately before
-				// presenting this image, so the generated presents'
-				// semaphores are signalled in queue order, by the thread
-				// that presents them.
-				present_job.copy_cmd = slot.copy_cmd;
-				present_job.copy_wait_sem = slot.gen_sem;
-				present_job.copy_fence = slot.fence;
-				for (size_t s = 0; s < acquired; s++)
-					present_job.copy_signal_sems[s] = slot.done_sems[s];
-				present_job.copy_signal_count = static_cast<u32>(acquired);
-			}
-			if (!EnqueuePresent(present_job))
+			if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]}))
 			{
 				// The presenter is stopping (shutdown on this same thread makes
-				// this unreachable in practice): if this job carries the
-				// copy submit, issue it here first — the one path where the
-				// worker still pays the drawable wait, in a race that is
-				// already tearing the session down — then present directly,
-				// waiting on the same semaphore the job would have, so the
-				// signal is still consumed exactly once.
-				if (present_job.copy_cmd != VK_NULL_HANDLE)
-				{
-					const VkPipelineStageFlags copy_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-					VkSubmitInfo copy_submit = {};
-					copy_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					copy_submit.waitSemaphoreCount = 1;
-					copy_submit.pWaitSemaphores = &present_job.copy_wait_sem;
-					copy_submit.pWaitDstStageMask = &copy_stage;
-					copy_submit.commandBufferCount = 1;
-					copy_submit.pCommandBuffers = &present_job.copy_cmd;
-					copy_submit.signalSemaphoreCount = present_job.copy_signal_count;
-					copy_submit.pSignalSemaphores = present_job.copy_signal_sems.data();
-					std::lock_guard lock(s_graphics_queue_submit_mutex);
-					vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &copy_submit,
-						present_job.copy_fence);
-				}
+				// this unreachable in practice): present directly, waiting on
+				// the same semaphore the job would have, so the signal is still
+				// consumed exactly once.
 				const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 					&slot.done_sems[i], 1, swap_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
 				if (vkQueuePresentKHR(present_queue, &present) != VK_SUCCESS)
