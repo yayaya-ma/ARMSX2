@@ -31,6 +31,8 @@ constexpr f32 CREDIT_EPSILON = 1.0e-4f;
 constexpr u32 MAX_PROBE_FAILURES = 4;
 
 constexpr auto STABILIZATION_DURATION = std::chrono::seconds(1);
+constexpr u32 STABILIZATION_EARLY_EXIT_FRAMES = 3;
+constexpr auto STABILIZATION_MAX_DURATION = std::chrono::seconds(2);
 constexpr auto PROBE_DURATION = std::chrono::seconds(1);
 constexpr auto DEFICIT_DURATION = std::chrono::seconds(1);
 constexpr auto PROBE_STEP_DELAY = std::chrono::milliseconds(250);
@@ -121,6 +123,9 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
         }
         if (1.0f / interval_seconds > burst_threshold) {
             diag.zero = FrameGenPacerZero::Burst;
+            // Step 3j: a burst is not a normal-band interval; it breaks
+            // the run counted towards the stabilisation early exit.
+            stable_normal_streak = 0;
             DeferEvaluations(interval);
             output_credit = 0.0f;
             return {};
@@ -136,11 +141,49 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     }
 
     if (stable_until) {
-        if (now < *stable_until) {
+        bool release = now >= *stable_until;
+        bool early = false;
+        if (!release) {
+            // Step 3j: the full second is a tax every stall collects on
+            // the ~35 frames that follow it, and with a >100 ms interval
+            // arriving every ~2 s the window — not the stall — is what
+            // covers the session (step 3i measured zstab at ~90% of all
+            // calls, from only ~5 zslow per 10 s window). Leave early
+            // once the cadence has demonstrably recovered:
+            // STABILIZATION_EARLY_EXIT_FRAMES intervals in a row inside
+            // the normal band. The band is the factor-of-
+            // BURST_CADENCE_RATIO window around the smoothed interval;
+            // its fast side (interval >= smoothed/3) was already
+            // enforced by the burst check above and its outer side
+            // (interval <= 100 ms) by the Slow branch, so only the slow
+            // side is tested here. The smoothed interval survives the
+            // exit — unlike Stabilize, which zeroes it — because it was
+            // rebuilt from the recovering cadence and is the estimate
+            // normal operation resumes with.
+            if (interval_seconds < smoothed_interval * BURST_CADENCE_RATIO) {
+                early = ++stable_normal_streak >= STABILIZATION_EARLY_EXIT_FRAMES;
+            } else {
+                stable_normal_streak = 0;
+            }
+            // Safety valve: re-fired Stabilize calls and deferred
+            // deadlines can chain a window past its nominal second
+            // indefinitely (a slow interval every other frame never
+            // builds the streak, yet keeps extending the window). Cap
+            // the whole episode at twice the nominal duration, counted
+            // from the Stabilize call that opened it.
+            if (!early && stable_since && now - *stable_since >= STABILIZATION_MAX_DURATION) {
+                early = true;
+            }
+            release = early;
+        }
+        if (!release) {
             diag.zero = FrameGenPacerZero::Stabilizing;
             return {};
         }
         stable_until.reset();
+        stable_since.reset();
+        stable_normal_streak = 0;
+        diag.early_exit = early;
     }
 
     if (target_rate == 0.0f) {
@@ -256,6 +299,15 @@ void FrameGenPacer::DeferEvaluations(Clock::duration amount) {
 }
 
 void FrameGenPacer::Stabilize(Clock::time_point now) {
+    // Step 3j: an episode starts at the first Stabilize call that finds
+    // no episode running; re-fires inside an episode keep the original
+    // start, so the episode cap in Plan() measures the whole lockout,
+    // not the latest extension. A fresh stall also breaks any run of
+    // normal intervals counted towards the early exit.
+    if (!stable_since) {
+        stable_since = now;
+    }
+    stable_normal_streak = 0;
     stable_until = now + STABILIZATION_DURATION;
     probe_until.reset();
     deficit_since.reset();
@@ -266,6 +318,8 @@ void FrameGenPacer::Stabilize(Clock::time_point now) {
 void FrameGenPacer::Reset() {
     last_frame.reset();
     stable_until.reset();
+    stable_since.reset();
+    stable_normal_streak = 0;
     probe_until.reset();
     next_probe.reset();
     deficit_since.reset();

@@ -504,6 +504,7 @@ namespace GSLsfg
 		u32 s_diag_pacer_z_slow = 0;    // interval > 100 ms; stabilising
 		u32 s_diag_pacer_z_burst = 0;   // interval far inside the smoothed one
 		u32 s_diag_pacer_z_stab = 0;    // inside a stabilisation window
+		u32 s_diag_pacer_z_eexit = 0;   // Step 3j: stabilisation windows released early. An event count, not a zero reason: the releasing call goes on to return generations, so this is NOT part of the w0 sum
 		u32 s_diag_pacer_z_unavail = 0; // FrameGen unavailable; pacer never asked
 		u32 s_diag_pacer_z_fixed = 0;   // fixed-multiplier path, limit was zero
 		u32 s_diag_pacer_z_target = 0;  // target-rate path zeros (budget + credit)
@@ -555,6 +556,8 @@ namespace GSLsfg
 				case Vulkan::FrameGenPacerZero::TargetCredit: s_diag_pacer_z_target++; break;
 				case Vulkan::FrameGenPacerZero::None: break;
 			}
+			if (d.early_exit)
+				s_diag_pacer_z_eexit++;
 			if (d.has_interval)
 			{
 				if (s_diag_pacer_raw_n == 0 || d.interval_ms < s_diag_pacer_raw_min_ms)
@@ -607,13 +610,13 @@ namespace GSLsfg
 					s_fp16_active.load(std::memory_order_relaxed) ? ", fp16" : "");
 				Console.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
 								"(last=%d) presented=%u. pacer: calls=%u w0=%u w1=%u w2=%u w3=%u zceil=%u zfirst=%u "
-								"znonpos=%u zslow=%u zburst=%u zstab=%u zunav=%u zfix=%u ztgt=%u raw=%.1f/%.1f/%.1f "
+								"znonpos=%u zslow=%u zburst=%u zstab=%u zeexit=%u zunav=%u zfix=%u ztgt=%u raw=%.1f/%.1f/%.1f "
 								"sm=%.1f/%.1f/%.1f tgt=%.0f ceil=%u lim=%u.",
 					s_diag_frames, s_diag_no_content, s_diag_other, s_diag_pacer_zero, s_diag_no_available,
 					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented,
 					s_diag_pacer_calls, s_diag_pacer_want[0], s_diag_pacer_want[1], s_diag_pacer_want[2],
 					s_diag_pacer_want[3], s_diag_pacer_z_ceiling, s_diag_pacer_z_first, s_diag_pacer_z_nonpos,
-					s_diag_pacer_z_slow, s_diag_pacer_z_burst, s_diag_pacer_z_stab, s_diag_pacer_z_unavail,
+					s_diag_pacer_z_slow, s_diag_pacer_z_burst, s_diag_pacer_z_stab, s_diag_pacer_z_eexit, s_diag_pacer_z_unavail,
 					s_diag_pacer_z_fixed, s_diag_pacer_z_target,
 					static_cast<double>(s_diag_pacer_raw_min_ms),
 					s_diag_pacer_raw_n ? s_diag_pacer_raw_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
@@ -672,6 +675,7 @@ namespace GSLsfg
 				s_diag_pacer_want[0] = s_diag_pacer_want[1] = s_diag_pacer_want[2] = s_diag_pacer_want[3] = 0;
 				s_diag_pacer_z_ceiling = s_diag_pacer_z_first = s_diag_pacer_z_nonpos = 0;
 				s_diag_pacer_z_slow = s_diag_pacer_z_burst = s_diag_pacer_z_stab = 0;
+				s_diag_pacer_z_eexit = 0;
 				s_diag_pacer_z_unavail = s_diag_pacer_z_fixed = s_diag_pacer_z_target = 0;
 				s_diag_pacer_raw_n = 0;
 				s_diag_pacer_raw_sum_ms = s_diag_pacer_sm_sum_ms = 0.0;

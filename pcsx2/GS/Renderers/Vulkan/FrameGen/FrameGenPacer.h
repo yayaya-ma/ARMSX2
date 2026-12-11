@@ -53,6 +53,7 @@ namespace Vulkan
 		f32 interval_ms = 0.0f; ///< the raw interval the call measured
 		f32 smoothed_ms = 0.0f; ///< the smoothed interval at the decision point
 		bool has_interval = false; ///< interval_ms / smoothed_ms are meaningful
+		bool early_exit = false;   ///< Step 3j: this call released a stabilisation window early
 	};
 
 	/// Decides how many frames to interpolate for the frame about to be presented.
@@ -81,6 +82,8 @@ namespace Vulkan
 
 		std::optional<Clock::time_point> last_frame;
 		std::optional<Clock::time_point> stable_until;
+		std::optional<Clock::time_point> stable_since; ///< Step 3j: when the current stabilisation episode began
+		u32 stable_normal_streak{};                    ///< Step 3j: consecutive in-band intervals inside the window
 		std::optional<Clock::time_point> probe_until;
 		std::optional<Clock::time_point> next_probe;
 		std::optional<Clock::time_point> deficit_since;
