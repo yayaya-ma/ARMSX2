@@ -1900,7 +1900,7 @@ namespace GSLsfg
 		if (generations > 0)
 		{
 			vkResetCommandBuffer(slot.copy_cmd, 0);
-			copy_ready = vkBeginCommandBuffer(slot.copy_cmd, begin) == VK_SUCCESS;
+			copy_ready = vkBeginCommandBuffer(slot.copy_cmd, &begin) == VK_SUCCESS;
 		}
 		u32 acquired_index[VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		size_t acquired = 0;
