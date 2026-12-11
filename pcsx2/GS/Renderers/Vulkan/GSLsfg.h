@@ -139,8 +139,16 @@ namespace GSLsfg
 	/// history is dropped when it is false, so the pair either side of the gap is never stitched
 	/// together into one bogus in-between frame.
 	///
-	/// Returns false if generation could not run this frame, in which case NOTHING was presented
-	/// or consumed and the caller must fall through to its ordinary present path.
+	/// Returns true when this call took the frame: the real frame was presented exactly once
+	/// (with any generated frames ahead of it) and `render_finished` was consumed exactly once.
+	/// That includes the paths where generation itself was declined (no new content, no
+	/// generated images, a slot wait, begin/end or submit failure): since step 3b those present
+	/// the real frame themselves, through the presenter queue, instead of handing it back.
+	///
+	/// Returns false only when frame generation did not take the frame at all — it is not
+	/// active, or the swap chain's geometry changed under it (the resize-transient frame,
+	/// whose present result the caller's resize handling consumes). In that case NOTHING was
+	/// presented or consumed and the caller must fall through to its ordinary present path.
 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
 		bool frame_has_new_content);
 

@@ -1,0 +1,174 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 61e80e9..154e7f4 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -1272,9 +1272,13 @@ namespace GSLsfg
+ 		return true;
+ 	}
+ 
+-	// Wait until every queued present has been issued. Used before returning
+-	// false from the present path, so the caller's own fallback present can
+-	// never overtake or run concurrently with a queued generated present.
++	// Wait until every queued present has been issued. Used on the paths
++	// that leave the generation sequence (the declines), so a present issued
++	// outside the presenter queue can never overtake or run concurrently
++	// with a queued generated present. Step 3b kept the drains where they
++	// were even though a decline's own present now uses the queue too: the
++	// paths' timing is unchanged, and the queue is empty when the frame
++	// changes hands.
+ 	void DrainPresenter()
+ 	{
+ 		std::unique_lock lock(s_presenter_mutex);
+@@ -1400,6 +1404,29 @@ namespace GSLsfg
+ 	// Step 3a: the graphics-queue submit mutex, shared with GSDeviceVK (see GSLsfg.h).
+ 	std::mutex& GetGraphicsQueueSubmitMutex() { return s_graphics_queue_submit_mutex; }
+ 
++	// Step 3b: present the real frame on a decline path, through the same
++	// mechanism the success path uses for its real frame (step 5 there): the
++	// presenter queue, falling back to a direct present when the presenter
++	// is stopping. The one difference is the wait semaphore. No generation
++	// submit ran on a decline, so nothing signals a slot done-semaphore;
++	// the present waits on the caller's render-finished semaphore itself,
++	// which is what consumes it — exactly once, as on every other path.
++	// EnsurePresenter runs first because a session whose early frames all
++	// decline (boot screens, a long pause) can get here before the success
++	// path ever started the presenter: an enqueue into a presenter that is
++	// not running would sit in the queue until shutdown, and the queue's
++	// backpressure would wedge the worker eight frames later.
++	void PresentRealFrameOnDecline(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
++		u32 real_index)
++	{
++		if (EnsurePresenter(present_queue) &&
++			EnqueuePresent({swap_chain->GetSwapChain(), render_finished, real_index}))
++			return;
++		const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
++			&render_finished, 1, swap_chain->GetSwapChainPtr(), &real_index, nullptr};
++		vkQueuePresentKHR(present_queue, &present);
++	}
++
+ 	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
+ 		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok)
+ 	{
+@@ -1407,6 +1434,10 @@ namespace GSLsfg
+ 		// as a later frame's.
+ 		const bool captured = std::exchange(s_captured, false);
+ 
++		// Step 3b: this decline stays the caller's. Frame generation is not
++		// running (or there is no swap chain to present into), so there is
++		// nothing here to present with; the caller's ordinary path owns the
++		// frame, including the acquire-cache reset this return precedes.
+ 		if (!s_active || !swap_chain || !s_frame_gen)
+ 			return false;
+ 
+@@ -1429,12 +1460,17 @@ namespace GSLsfg
+ 			s_diag_no_content++;
+ 			DrainPresenter();
+ 			NoteFramesDisplayed(1, 0);
+-			return false;
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
+ 		}
+ 		s_diag_frames++;
+ 
+ 		// A resize between Initialize and here would have us reading mismatched extents. Decline
+ 		// the frame; the caller presents normally and the next Initialize picks up the new size.
++		// Step 3b: this decline stays the caller's too. It is the one decline whose present
++		// result the caller acts on (an OUT_OF_DATE, or a SUBOPTIMAL after a surface rotation,
++		// feeds its resize request), and it happens exactly on the geometry-change frame —
++		// handing it to the presenter queue would drop that result.
+ 		if (swap_chain->GetImageWidth() != s_extent.width || swap_chain->GetImageHeight() != s_extent.height)
+ 		{
+ 			s_diag_other++;
+@@ -1453,7 +1489,8 @@ namespace GSLsfg
+ 			s_diag_other++;
+ 			DrainPresenter();
+ 			NoteFramesDisplayed(1, 0);
+-			return false;
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
+ 		}
+ 
+ 		// 1. Record the chain work for this frame, then ask how many frames to interpolate.
+@@ -1472,7 +1509,8 @@ namespace GSLsfg
+ 		if (slot.submitted)
+ 		{
+ 			// Bounded rather than UINT64_MAX: a lost surface must not wedge the GS thread. If it
+-			// does expire, decline the frame — the caller still presents normally.
++			// does expire, generation is declined and the real frame goes out on its own
++			// (PresentRealFrameOnDecline).
+ 			static constexpr u64 kSlotTimeoutNs = 200ull * 1000 * 1000;
+ 			const u64 slotwait_start = DiagNowNs();
+ 			const VkResult slot_wait = vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs);
+@@ -1482,7 +1520,8 @@ namespace GSLsfg
+ 				s_diag_other++;
+ 				DrainPresenter();
+ 				NoteFramesDisplayed(1, 0);
+-				return false;
++				PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++				return true;
+ 			}
+ 		}
+ 		vkResetFences(s_vk_device, 1, &slot.fence);
+@@ -1508,7 +1547,10 @@ namespace GSLsfg
+ 			VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+ 		vkResetCommandBuffer(slot.cmd, 0);
+ 		if (vkBeginCommandBuffer(slot.cmd, &begin) != VK_SUCCESS)
+-			return false;
++		{
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
++		}
+ 		if (s_query_pool != VK_NULL_HANDLE)
+ 		{
+ 			vkCmdResetQueryPool(slot.cmd, s_query_pool, slot_index * 2, 2);
+@@ -1699,13 +1741,15 @@ namespace GSLsfg
+ 		if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS)
+ 		{
+ 			DrainPresenter();
+-			return false;
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
+ 		}
+ 
+ 		if (!EnsurePresenter(present_queue))
+ 		{
+ 			DrainPresenter();
+-			return false;
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
+ 		}
+ 
+ 		// 3. ONE submit. It waits on the caller's render-finished semaphore plus every acquire,
+@@ -1741,7 +1785,8 @@ namespace GSLsfg
+ 		if (submit_res != VK_SUCCESS)
+ 		{
+ 			DrainPresenter();
+-			return false;
++			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
++			return true;
+ 		}
+ 		slot.submitted = true;
+ 		slot.timed = s_query_pool != VK_NULL_HANDLE;
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+index c12fb8b..edda144 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+@@ -139,8 +139,16 @@ namespace GSLsfg
+ 	/// history is dropped when it is false, so the pair either side of the gap is never stitched
+ 	/// together into one bogus in-between frame.
+ 	///
+-	/// Returns false if generation could not run this frame, in which case NOTHING was presented
+-	/// or consumed and the caller must fall through to its ordinary present path.
++	/// Returns true when this call took the frame: the real frame was presented exactly once
++	/// (with any generated frames ahead of it) and `render_finished` was consumed exactly once.
++	/// That includes the paths where generation itself was declined (no new content, no
++	/// generated images, a slot wait, begin/end or submit failure): since step 3b those present
++	/// the real frame themselves, through the presenter queue, instead of handing it back.
++	///
++	/// Returns false only when frame generation did not take the frame at all — it is not
++	/// active, or the swap chain's geometry changed under it (the resize-transient frame,
++	/// whose present result the caller's resize handling consumes). In that case NOTHING was
++	/// presented or consumed and the caller must fall through to its ordinary present path.
+ 	bool PresentWithGeneration(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
+ 		bool frame_has_new_content);
+ 
