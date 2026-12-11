@@ -1,0 +1,365 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.cpp b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.cpp
+index a23c397..528d148 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.cpp
+@@ -216,9 +216,13 @@ void FrameGen::Process(const Device& device, vk::CommandBuffer cmdbuf, VkImage i
+ size_t FrameGen::WantedGenerations(size_t capacity) {
+     if (unavailable) {
+         plan = {};
++        // Step 3i: record that this zero never reached the pacer.
++        last_pacer_diag = {};
++        last_pacer_diag.zero = FrameGenPacerZero::Unavailable;
+         return 0;
+     }
+     plan = pacer.Plan(capacity);
++    last_pacer_diag = pacer.Diag();
+     return plan.generations;
+ }
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.h b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.h
+index b6fbca4..d316520 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.h
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGen.h
+@@ -55,6 +55,11 @@ public:
+ 
+     [[nodiscard]] size_t WantedGenerations(size_t capacity);
+ 
++    /// Step 3i: the pacer decision behind the most recent
++    /// WantedGenerations call (or why the pacer was never asked), for
++    /// windowed diagnostics in the caller.
++    [[nodiscard]] const FrameGenPacerDiag& LastPacerDiag() const { return last_pacer_diag; }
++
+     [[nodiscard]] size_t GeneratedFrameCount() const;
+ 
+     /// Whether a shader or device check turned generation off for the session, and why.
+@@ -80,6 +85,7 @@ private:
+     std::optional<LsfgChain> chain;
+     FrameGenPacer pacer;
+     FrameGenPlan plan{};
++    FrameGenPacerDiag last_pacer_diag;
+     /// PORT: stands in for Eden's `Frame::index`. LsfgGenerate keys its descriptor sets by target
+     /// slot and only rewrites them when the view in that slot changes, so a destination image
+     /// needs a *stable* index — Eden gets one from its frame pool, we recover it by remembering
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.cpp b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.cpp
+index dc583b1..6a01be4 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.cpp
+@@ -52,7 +52,13 @@ constexpr auto PROBE_STEP_DELAY = std::chrono::milliseconds(250);
+ 
+ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+     const size_t ceiling = std::min(capacity, FrameGenSettings::MaxGenerations());
++    // Step 3i: a fresh decision record for this call. Everything below
++    // only writes into it; no branch reads it, so no decision can change.
++    diag = {};
++    diag.ceiling = ceiling;
++    diag.target_rate = FrameGenSettings::TargetRate();
+     if (ceiling == 0) {
++        diag.zero = FrameGenPacerZero::Ceiling;
+         Reset();
+         return {};
+     }
+@@ -60,6 +66,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+     const Clock::time_point now = Clock::now();
+     const size_t previous_generations = std::exchange(issued_generations, 0);
+     if (!last_frame) {
++        diag.zero = FrameGenPacerZero::First;
+         last_frame = now;
+         return {};
+     }
+@@ -67,8 +74,15 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+     const Clock::duration interval = now - *last_frame;
+     const f32 interval_seconds = std::chrono::duration<f32>(interval).count();
+     last_frame = now;
++    // Step 3i: the raw interval, and the smoothed value as it stands
++    // before this call touches it (the two Stabilize branches below
++    // decide on exactly this pair; Stabilize itself zeroes the member).
++    diag.has_interval = true;
++    diag.interval_ms = interval_seconds * 1000.0f;
++    diag.smoothed_ms = smoothed_interval * 1000.0f;
+ 
+     if (interval_seconds <= 0.0f) {
++        diag.zero = FrameGenPacerZero::NonPositive;
+         Stabilize(now);
+         return {};
+     }
+@@ -76,6 +90,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+     const f32 target_rate = FrameGenSettings::TargetRate();
+ 
+     if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
++        diag.zero = FrameGenPacerZero::Slow;
+         Stabilize(now);
+         return {};
+     }
+@@ -94,6 +109,10 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+                             ? smoothed_interval +
+                                   (interval_seconds - smoothed_interval) * INTERVAL_SMOOTHING
+                             : interval_seconds;
++    // Step 3i: from here on, decisions are made against the updated
++    // smoothed interval (and the limit as it stands).
++    diag.smoothed_ms = smoothed_interval * 1000.0f;
++    diag.limit = limit;
+ 
+     if (smoothed_interval > 0.0f) {
+         f32 burst_threshold = BURST_CADENCE_RATIO / smoothed_interval;
+@@ -101,6 +120,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+             burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
+         }
+         if (1.0f / interval_seconds > burst_threshold) {
++            diag.zero = FrameGenPacerZero::Burst;
+             DeferEvaluations(interval);
+             output_credit = 0.0f;
+             return {};
+@@ -117,6 +137,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+ 
+     if (stable_until) {
+         if (now < *stable_until) {
++            diag.zero = FrameGenPacerZero::Stabilizing;
+             return {};
+         }
+         stable_until.reset();
+@@ -126,14 +147,19 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+         limit = std::min(FrameGenSettings::Generations(), ceiling);
+         output_credit = 0.0f;
+         issued_generations = limit;
++        diag.limit = limit;
++        diag.generations = limit;
++        diag.zero = limit > 0 ? FrameGenPacerZero::None : FrameGenPacerZero::FixedZero;
+         return {.generations = limit, .warm = limit > 0};
+     }
+ 
+     UpdateLimit(now, 1.0f / smoothed_interval, target_rate, ceiling);
++    diag.limit = limit;
+ 
+     const size_t allowed = std::min(limit, ceiling);
+     const f32 desired_outputs = smoothed_interval * target_rate;
+     if (allowed == 0 || desired_outputs <= 1.0f) {
++        diag.zero = FrameGenPacerZero::TargetBudget;
+         output_credit = 0.0f;
+         return {};
+     }
+@@ -151,6 +177,8 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
+     }
+ 
+     issued_generations = generations;
++    diag.generations = generations;
++    diag.zero = generations > 0 ? FrameGenPacerZero::None : FrameGenPacerZero::TargetCredit;
+     return {.generations = generations, .warm = true};
+ }
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.h b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.h
+index 9e1b7bc..d33d14b 100644
+--- a/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.h
++++ b/pcsx2/GS/Renderers/Vulkan/FrameGen/FrameGenPacer.h
+@@ -19,6 +19,42 @@ namespace Vulkan
+ 		bool warm{};
+ 	};
+ 
++	/// Step 3i (measurement only): which branch of Plan() produced the
++	/// answer. Every early return in Plan() reads as "zero generations" to
++	/// the caller, but they mean very different things — a burst rejection
++	/// is the pacer working as designed, a stabilisation window is one bad
++	/// interval taxing the next second of frames — so the zeros are worth
++	/// attributing instead of lumping together.
++	enum class FrameGenPacerZero
++	{
++		None,         ///< generations were issued (or the fixed path returned its limit)
++		Ceiling,      ///< capacity / settings allowed nothing; the pacer reset itself
++		First,        ///< no previous frame to measure an interval against
++		NonPositive,  ///< the measured interval was not positive; stabilising
++		Slow,         ///< the measured interval implies under 10 fps; stabilising
++		Burst,        ///< the frame arrived far inside the smoothed interval
++		Stabilizing,  ///< still inside a stabilisation window an earlier frame opened
++		FixedZero,    ///< fixed-multiplier path, but the configured limit was zero
++		TargetBudget, ///< target-rate path: no budget, or the target needs no extra output yet
++		TargetCredit, ///< target-rate path: the output credit did not reach a whole extra frame
++		Unavailable,  ///< FrameGen never reached the pacer (set by FrameGen, not Plan)
++	};
++
++	/// A snapshot of one Plan() call's decision, for windowed diagnostics.
++	/// Written by Plan() on every call and read once by the caller. It
++	/// carries no behaviour: Plan() would decide identically without it.
++	struct FrameGenPacerDiag
++	{
++		FrameGenPacerZero zero = FrameGenPacerZero::None;
++		size_t generations = 0; ///< what Plan() returned
++		size_t ceiling = 0;     ///< the capacity ceiling the call worked under
++		size_t limit = 0;       ///< the generation limit in force at the decision
++		f32 target_rate = 0.0f; ///< the target the call worked under (0 = fixed multiplier)
++		f32 interval_ms = 0.0f; ///< the raw interval the call measured
++		f32 smoothed_ms = 0.0f; ///< the smoothed interval at the decision point
++		bool has_interval = false; ///< interval_ms / smoothed_ms are meaningful
++	};
++
+ 	/// Decides how many frames to interpolate for the frame about to be presented.
+ 	///
+ 	/// The naive alternative — always generate LsfgMultiplier-1 frames — is what makes frame
+@@ -33,6 +69,9 @@ namespace Vulkan
+ 
+ 		void Reset();
+ 
++		/// Step 3i: the most recent Plan() call's decision record.
++		[[nodiscard]] const FrameGenPacerDiag& Diag() const { return diag; }
++
+ 	private:
+ 		using Clock = std::chrono::steady_clock;
+ 
+@@ -53,5 +92,6 @@ namespace Vulkan
+ 		size_t probe_previous_limit{};
+ 		size_t limit{};
+ 		u32 probe_failures{};
++		FrameGenPacerDiag diag;
+ 	};
+ } // namespace Vulkan
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 4913f39..f50511a 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -488,6 +488,35 @@ namespace GSLsfg
+ 		std::atomic<u64> s_diag_bacq_ns{0};     // GS thread: DoBeginPresent's acquire sequence
+ 		std::atomic<u64> s_diag_rec_ns{0};      // GS thread: composition recording interval
+ 		std::atomic<u64> s_diag_submitfn_ns{0}; // GS thread: SubmitCommandBuffer, the whole call
++		// Step 3i: why the pacer answers what it answers. pacer0 above says
++		// THAT it refused; these say which of Plan()'s branches refused.
++		// Written on the GS thread at post time, where WantedGenerations is
++		// called (see NotePacerDiag); published and reset with the rest in
++		// NoteFramesDisplayed. The w* counters bucket the generations the
++		// pacer returned (0 / 1 / 2 / 3+); the z* counters split the zeros
++		// by branch; raw / sm are the raw and smoothed intervals (ms) of
++		// the calls that had one, as min / avg / max.
++		u32 s_diag_pacer_calls = 0;
++		u32 s_diag_pacer_want[4] = {};
++		u32 s_diag_pacer_z_ceiling = 0; // capacity / settings allowed nothing
++		u32 s_diag_pacer_z_first = 0;   // no previous frame to measure against
++		u32 s_diag_pacer_z_nonpos = 0;  // interval <= 0; stabilising
++		u32 s_diag_pacer_z_slow = 0;    // interval > 100 ms; stabilising
++		u32 s_diag_pacer_z_burst = 0;   // interval far inside the smoothed one
++		u32 s_diag_pacer_z_stab = 0;    // inside a stabilisation window
++		u32 s_diag_pacer_z_unavail = 0; // FrameGen unavailable; pacer never asked
++		u32 s_diag_pacer_z_fixed = 0;   // fixed-multiplier path, limit was zero
++		u32 s_diag_pacer_z_target = 0;  // target-rate path zeros (budget + credit)
++		u32 s_diag_pacer_raw_n = 0;
++		double s_diag_pacer_raw_sum_ms = 0.0;
++		float s_diag_pacer_raw_min_ms = 0.0f;
++		float s_diag_pacer_raw_max_ms = 0.0f;
++		double s_diag_pacer_sm_sum_ms = 0.0;
++		float s_diag_pacer_sm_min_ms = 0.0f;
++		float s_diag_pacer_sm_max_ms = 0.0f;
++		float s_diag_pacer_target = 0.0f; // target rate of the window's last call
++		u32 s_diag_pacer_ceiling = 0;     // ceiling of the window's last call
++		u32 s_diag_pacer_limit = 0;       // limit in force at the window's last call
+ 
+ 		u64 DiagNowNs()
+ 		{
+@@ -504,6 +533,47 @@ namespace GSLsfg
+ 			}
+ 		}
+ 
++		/// Step 3i: fold one pacer decision into the window counters above.
++		/// Runs on the GS thread at post time, immediately after the
++		/// WantedGenerations call it describes, so the record is always the
++		/// one that produced the `wanted` the job is about to carry.
++		void NotePacerDiag(const Vulkan::FrameGenPacerDiag& d)
++		{
++			s_diag_pacer_calls++;
++			s_diag_pacer_want[std::min<size_t>(d.generations, 3)]++;
++			switch (d.zero)
++			{
++				case Vulkan::FrameGenPacerZero::Ceiling: s_diag_pacer_z_ceiling++; break;
++				case Vulkan::FrameGenPacerZero::First: s_diag_pacer_z_first++; break;
++				case Vulkan::FrameGenPacerZero::NonPositive: s_diag_pacer_z_nonpos++; break;
++				case Vulkan::FrameGenPacerZero::Slow: s_diag_pacer_z_slow++; break;
++				case Vulkan::FrameGenPacerZero::Burst: s_diag_pacer_z_burst++; break;
++				case Vulkan::FrameGenPacerZero::Stabilizing: s_diag_pacer_z_stab++; break;
++				case Vulkan::FrameGenPacerZero::Unavailable: s_diag_pacer_z_unavail++; break;
++				case Vulkan::FrameGenPacerZero::FixedZero: s_diag_pacer_z_fixed++; break;
++				case Vulkan::FrameGenPacerZero::TargetBudget:
++				case Vulkan::FrameGenPacerZero::TargetCredit: s_diag_pacer_z_target++; break;
++				case Vulkan::FrameGenPacerZero::None: break;
++			}
++			if (d.has_interval)
++			{
++				if (s_diag_pacer_raw_n == 0 || d.interval_ms < s_diag_pacer_raw_min_ms)
++					s_diag_pacer_raw_min_ms = d.interval_ms;
++				if (s_diag_pacer_raw_n == 0 || d.interval_ms > s_diag_pacer_raw_max_ms)
++					s_diag_pacer_raw_max_ms = d.interval_ms;
++				s_diag_pacer_raw_sum_ms += static_cast<double>(d.interval_ms);
++				if (s_diag_pacer_raw_n == 0 || d.smoothed_ms < s_diag_pacer_sm_min_ms)
++					s_diag_pacer_sm_min_ms = d.smoothed_ms;
++				if (s_diag_pacer_raw_n == 0 || d.smoothed_ms > s_diag_pacer_sm_max_ms)
++					s_diag_pacer_sm_max_ms = d.smoothed_ms;
++				s_diag_pacer_sm_sum_ms += static_cast<double>(d.smoothed_ms);
++				s_diag_pacer_raw_n++;
++			}
++			s_diag_pacer_target = d.target_rate;
++			s_diag_pacer_ceiling = static_cast<u32>(d.ceiling);
++			s_diag_pacer_limit = static_cast<u32>(d.limit);
++		}
++
+ 		/// Book frames as they reach the presentation engine and republish the rate once a
+ 		/// second. Called on the declined paths too, with nothing generated: a real frame still
+ 		/// went out, and a counter that stops updating whenever generation is skipped would sit
+@@ -536,9 +606,22 @@ namespace GSLsfg
+ 					s_last_run_extent.height, s_last_run_game ? "game image" : "screen",
+ 					s_fp16_active.load(std::memory_order_relaxed) ? ", fp16" : "");
+ 				Console.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
+-								"(last=%d) presented=%u.",
++								"(last=%d) presented=%u. pacer: calls=%u w0=%u w1=%u w2=%u w3=%u zceil=%u zfirst=%u "
++								"znonpos=%u zslow=%u zburst=%u zstab=%u zunav=%u zfix=%u ztgt=%u raw=%.1f/%.1f/%.1f "
++								"sm=%.1f/%.1f/%.1f tgt=%.0f ceil=%u lim=%u.",
+ 					s_diag_frames, s_diag_no_content, s_diag_other, s_diag_pacer_zero, s_diag_no_available,
+-					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented);
++					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented,
++					s_diag_pacer_calls, s_diag_pacer_want[0], s_diag_pacer_want[1], s_diag_pacer_want[2],
++					s_diag_pacer_want[3], s_diag_pacer_z_ceiling, s_diag_pacer_z_first, s_diag_pacer_z_nonpos,
++					s_diag_pacer_z_slow, s_diag_pacer_z_burst, s_diag_pacer_z_stab, s_diag_pacer_z_unavail,
++					s_diag_pacer_z_fixed, s_diag_pacer_z_target,
++					static_cast<double>(s_diag_pacer_raw_min_ms),
++					s_diag_pacer_raw_n ? s_diag_pacer_raw_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
++					static_cast<double>(s_diag_pacer_raw_max_ms),
++					static_cast<double>(s_diag_pacer_sm_min_ms),
++					s_diag_pacer_raw_n ? s_diag_pacer_sm_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
++					static_cast<double>(s_diag_pacer_sm_max_ms),
++					static_cast<double>(s_diag_pacer_target), s_diag_pacer_ceiling, s_diag_pacer_limit);
+ 				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
+ 					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
+ 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
+@@ -585,6 +668,17 @@ namespace GSLsfg
+ 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
+ 				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
+ 				s_diag_job_count = 0;
++				s_diag_pacer_calls = 0;
++				s_diag_pacer_want[0] = s_diag_pacer_want[1] = s_diag_pacer_want[2] = s_diag_pacer_want[3] = 0;
++				s_diag_pacer_z_ceiling = s_diag_pacer_z_first = s_diag_pacer_z_nonpos = 0;
++				s_diag_pacer_z_slow = s_diag_pacer_z_burst = s_diag_pacer_z_stab = 0;
++				s_diag_pacer_z_unavail = s_diag_pacer_z_fixed = s_diag_pacer_z_target = 0;
++				s_diag_pacer_raw_n = 0;
++				s_diag_pacer_raw_sum_ms = s_diag_pacer_sm_sum_ms = 0.0;
++				s_diag_pacer_raw_min_ms = s_diag_pacer_raw_max_ms = 0.0f;
++				s_diag_pacer_sm_min_ms = s_diag_pacer_sm_max_ms = 0.0f;
++				s_diag_pacer_target = 0.0f;
++				s_diag_pacer_ceiling = s_diag_pacer_limit = 0;
+ 			}
+ 			s_fps_window_start = now;
+ 			s_fps_real = 0;
+@@ -2174,10 +2268,17 @@ namespace GSLsfg
+ 		// the plan this call just made, where it used to read the
+ 		// previous frame's — the plan a frame is generated under is one
+ 		// frame fresher, nothing more.
+-		const size_t wanted = (frame_has_new_content && !s_gen_images.empty()) ?
+-			s_frame_gen->WantedGenerations(
+-				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages())) :
+-			0;
++		// Step 3i: the same call, unfolded so the pacer's decision record
++		// can be folded into the window counters before the post. The
++		// condition, the capacity expression and the value are unchanged;
++		// frames the condition turns away still never feed the pacer.
++		size_t wanted = 0;
++		if (frame_has_new_content && !s_gen_images.empty())
++		{
++			wanted = s_frame_gen->WantedGenerations(
++				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages()));
++			NotePacerDiag(s_frame_gen->LastPacerDiag());
++		}
+ 
+ 		if (!EnsureStepWorker())
+ 		{

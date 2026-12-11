@@ -55,6 +55,11 @@ public:
 
     [[nodiscard]] size_t WantedGenerations(size_t capacity);
 
+    /// Step 3i: the pacer decision behind the most recent
+    /// WantedGenerations call (or why the pacer was never asked), for
+    /// windowed diagnostics in the caller.
+    [[nodiscard]] const FrameGenPacerDiag& LastPacerDiag() const { return last_pacer_diag; }
+
     [[nodiscard]] size_t GeneratedFrameCount() const;
 
     /// Whether a shader or device check turned generation off for the session, and why.
@@ -80,6 +85,7 @@ private:
     std::optional<LsfgChain> chain;
     FrameGenPacer pacer;
     FrameGenPlan plan{};
+    FrameGenPacerDiag last_pacer_diag;
     /// PORT: stands in for Eden's `Frame::index`. LsfgGenerate keys its descriptor sets by target
     /// slot and only rewrites them when the view in that slot changes, so a destination image
     /// needs a *stable* index — Eden gets one from its frame pool, we recover it by remembering

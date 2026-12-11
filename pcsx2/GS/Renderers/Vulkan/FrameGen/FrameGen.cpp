@@ -216,9 +216,13 @@ void FrameGen::Process(const Device& device, vk::CommandBuffer cmdbuf, VkImage i
 size_t FrameGen::WantedGenerations(size_t capacity) {
     if (unavailable) {
         plan = {};
+        // Step 3i: record that this zero never reached the pacer.
+        last_pacer_diag = {};
+        last_pacer_diag.zero = FrameGenPacerZero::Unavailable;
         return 0;
     }
     plan = pacer.Plan(capacity);
+    last_pacer_diag = pacer.Diag();
     return plan.generations;
 }
 

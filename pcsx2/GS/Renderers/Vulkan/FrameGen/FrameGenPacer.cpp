@@ -52,7 +52,13 @@ constexpr auto PROBE_STEP_DELAY = std::chrono::milliseconds(250);
 
 FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     const size_t ceiling = std::min(capacity, FrameGenSettings::MaxGenerations());
+    // Step 3i: a fresh decision record for this call. Everything below
+    // only writes into it; no branch reads it, so no decision can change.
+    diag = {};
+    diag.ceiling = ceiling;
+    diag.target_rate = FrameGenSettings::TargetRate();
     if (ceiling == 0) {
+        diag.zero = FrameGenPacerZero::Ceiling;
         Reset();
         return {};
     }
@@ -60,6 +66,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     const Clock::time_point now = Clock::now();
     const size_t previous_generations = std::exchange(issued_generations, 0);
     if (!last_frame) {
+        diag.zero = FrameGenPacerZero::First;
         last_frame = now;
         return {};
     }
@@ -67,8 +74,15 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     const Clock::duration interval = now - *last_frame;
     const f32 interval_seconds = std::chrono::duration<f32>(interval).count();
     last_frame = now;
+    // Step 3i: the raw interval, and the smoothed value as it stands
+    // before this call touches it (the two Stabilize branches below
+    // decide on exactly this pair; Stabilize itself zeroes the member).
+    diag.has_interval = true;
+    diag.interval_ms = interval_seconds * 1000.0f;
+    diag.smoothed_ms = smoothed_interval * 1000.0f;
 
     if (interval_seconds <= 0.0f) {
+        diag.zero = FrameGenPacerZero::NonPositive;
         Stabilize(now);
         return {};
     }
@@ -76,6 +90,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     const f32 target_rate = FrameGenSettings::TargetRate();
 
     if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
+        diag.zero = FrameGenPacerZero::Slow;
         Stabilize(now);
         return {};
     }
@@ -94,6 +109,10 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
                             ? smoothed_interval +
                                   (interval_seconds - smoothed_interval) * INTERVAL_SMOOTHING
                             : interval_seconds;
+    // Step 3i: from here on, decisions are made against the updated
+    // smoothed interval (and the limit as it stands).
+    diag.smoothed_ms = smoothed_interval * 1000.0f;
+    diag.limit = limit;
 
     if (smoothed_interval > 0.0f) {
         f32 burst_threshold = BURST_CADENCE_RATIO / smoothed_interval;
@@ -101,6 +120,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
             burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
         }
         if (1.0f / interval_seconds > burst_threshold) {
+            diag.zero = FrameGenPacerZero::Burst;
             DeferEvaluations(interval);
             output_credit = 0.0f;
             return {};
@@ -117,6 +137,7 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
 
     if (stable_until) {
         if (now < *stable_until) {
+            diag.zero = FrameGenPacerZero::Stabilizing;
             return {};
         }
         stable_until.reset();
@@ -126,14 +147,19 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
         limit = std::min(FrameGenSettings::Generations(), ceiling);
         output_credit = 0.0f;
         issued_generations = limit;
+        diag.limit = limit;
+        diag.generations = limit;
+        diag.zero = limit > 0 ? FrameGenPacerZero::None : FrameGenPacerZero::FixedZero;
         return {.generations = limit, .warm = limit > 0};
     }
 
     UpdateLimit(now, 1.0f / smoothed_interval, target_rate, ceiling);
+    diag.limit = limit;
 
     const size_t allowed = std::min(limit, ceiling);
     const f32 desired_outputs = smoothed_interval * target_rate;
     if (allowed == 0 || desired_outputs <= 1.0f) {
+        diag.zero = FrameGenPacerZero::TargetBudget;
         output_credit = 0.0f;
         return {};
     }
@@ -151,6 +177,8 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
     }
 
     issued_generations = generations;
+    diag.generations = generations;
+    diag.zero = generations > 0 ? FrameGenPacerZero::None : FrameGenPacerZero::TargetCredit;
     return {.generations = generations, .warm = true};
 }
 

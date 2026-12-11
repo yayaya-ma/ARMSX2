@@ -488,6 +488,35 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_bacq_ns{0};     // GS thread: DoBeginPresent's acquire sequence
 		std::atomic<u64> s_diag_rec_ns{0};      // GS thread: composition recording interval
 		std::atomic<u64> s_diag_submitfn_ns{0}; // GS thread: SubmitCommandBuffer, the whole call
+		// Step 3i: why the pacer answers what it answers. pacer0 above says
+		// THAT it refused; these say which of Plan()'s branches refused.
+		// Written on the GS thread at post time, where WantedGenerations is
+		// called (see NotePacerDiag); published and reset with the rest in
+		// NoteFramesDisplayed. The w* counters bucket the generations the
+		// pacer returned (0 / 1 / 2 / 3+); the z* counters split the zeros
+		// by branch; raw / sm are the raw and smoothed intervals (ms) of
+		// the calls that had one, as min / avg / max.
+		u32 s_diag_pacer_calls = 0;
+		u32 s_diag_pacer_want[4] = {};
+		u32 s_diag_pacer_z_ceiling = 0; // capacity / settings allowed nothing
+		u32 s_diag_pacer_z_first = 0;   // no previous frame to measure against
+		u32 s_diag_pacer_z_nonpos = 0;  // interval <= 0; stabilising
+		u32 s_diag_pacer_z_slow = 0;    // interval > 100 ms; stabilising
+		u32 s_diag_pacer_z_burst = 0;   // interval far inside the smoothed one
+		u32 s_diag_pacer_z_stab = 0;    // inside a stabilisation window
+		u32 s_diag_pacer_z_unavail = 0; // FrameGen unavailable; pacer never asked
+		u32 s_diag_pacer_z_fixed = 0;   // fixed-multiplier path, limit was zero
+		u32 s_diag_pacer_z_target = 0;  // target-rate path zeros (budget + credit)
+		u32 s_diag_pacer_raw_n = 0;
+		double s_diag_pacer_raw_sum_ms = 0.0;
+		float s_diag_pacer_raw_min_ms = 0.0f;
+		float s_diag_pacer_raw_max_ms = 0.0f;
+		double s_diag_pacer_sm_sum_ms = 0.0;
+		float s_diag_pacer_sm_min_ms = 0.0f;
+		float s_diag_pacer_sm_max_ms = 0.0f;
+		float s_diag_pacer_target = 0.0f; // target rate of the window's last call
+		u32 s_diag_pacer_ceiling = 0;     // ceiling of the window's last call
+		u32 s_diag_pacer_limit = 0;       // limit in force at the window's last call
 
 		u64 DiagNowNs()
 		{
@@ -502,6 +531,47 @@ namespace GSLsfg
 			while (prev < value && !slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
 			{
 			}
+		}
+
+		/// Step 3i: fold one pacer decision into the window counters above.
+		/// Runs on the GS thread at post time, immediately after the
+		/// WantedGenerations call it describes, so the record is always the
+		/// one that produced the `wanted` the job is about to carry.
+		void NotePacerDiag(const Vulkan::FrameGenPacerDiag& d)
+		{
+			s_diag_pacer_calls++;
+			s_diag_pacer_want[std::min<size_t>(d.generations, 3)]++;
+			switch (d.zero)
+			{
+				case Vulkan::FrameGenPacerZero::Ceiling: s_diag_pacer_z_ceiling++; break;
+				case Vulkan::FrameGenPacerZero::First: s_diag_pacer_z_first++; break;
+				case Vulkan::FrameGenPacerZero::NonPositive: s_diag_pacer_z_nonpos++; break;
+				case Vulkan::FrameGenPacerZero::Slow: s_diag_pacer_z_slow++; break;
+				case Vulkan::FrameGenPacerZero::Burst: s_diag_pacer_z_burst++; break;
+				case Vulkan::FrameGenPacerZero::Stabilizing: s_diag_pacer_z_stab++; break;
+				case Vulkan::FrameGenPacerZero::Unavailable: s_diag_pacer_z_unavail++; break;
+				case Vulkan::FrameGenPacerZero::FixedZero: s_diag_pacer_z_fixed++; break;
+				case Vulkan::FrameGenPacerZero::TargetBudget:
+				case Vulkan::FrameGenPacerZero::TargetCredit: s_diag_pacer_z_target++; break;
+				case Vulkan::FrameGenPacerZero::None: break;
+			}
+			if (d.has_interval)
+			{
+				if (s_diag_pacer_raw_n == 0 || d.interval_ms < s_diag_pacer_raw_min_ms)
+					s_diag_pacer_raw_min_ms = d.interval_ms;
+				if (s_diag_pacer_raw_n == 0 || d.interval_ms > s_diag_pacer_raw_max_ms)
+					s_diag_pacer_raw_max_ms = d.interval_ms;
+				s_diag_pacer_raw_sum_ms += static_cast<double>(d.interval_ms);
+				if (s_diag_pacer_raw_n == 0 || d.smoothed_ms < s_diag_pacer_sm_min_ms)
+					s_diag_pacer_sm_min_ms = d.smoothed_ms;
+				if (s_diag_pacer_raw_n == 0 || d.smoothed_ms > s_diag_pacer_sm_max_ms)
+					s_diag_pacer_sm_max_ms = d.smoothed_ms;
+				s_diag_pacer_sm_sum_ms += static_cast<double>(d.smoothed_ms);
+				s_diag_pacer_raw_n++;
+			}
+			s_diag_pacer_target = d.target_rate;
+			s_diag_pacer_ceiling = static_cast<u32>(d.ceiling);
+			s_diag_pacer_limit = static_cast<u32>(d.limit);
 		}
 
 		/// Book frames as they reach the presentation engine and republish the rate once a
@@ -536,9 +606,22 @@ namespace GSLsfg
 					s_last_run_extent.height, s_last_run_game ? "game image" : "screen",
 					s_fp16_active.load(std::memory_order_relaxed) ? ", fp16" : "");
 				Console.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
-								"(last=%d) presented=%u.",
+								"(last=%d) presented=%u. pacer: calls=%u w0=%u w1=%u w2=%u w3=%u zceil=%u zfirst=%u "
+								"znonpos=%u zslow=%u zburst=%u zstab=%u zunav=%u zfix=%u ztgt=%u raw=%.1f/%.1f/%.1f "
+								"sm=%.1f/%.1f/%.1f tgt=%.0f ceil=%u lim=%u.",
 					s_diag_frames, s_diag_no_content, s_diag_other, s_diag_pacer_zero, s_diag_no_available,
-					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented);
+					s_diag_acquire_fail, s_diag_last_acquire, s_diag_presented,
+					s_diag_pacer_calls, s_diag_pacer_want[0], s_diag_pacer_want[1], s_diag_pacer_want[2],
+					s_diag_pacer_want[3], s_diag_pacer_z_ceiling, s_diag_pacer_z_first, s_diag_pacer_z_nonpos,
+					s_diag_pacer_z_slow, s_diag_pacer_z_burst, s_diag_pacer_z_stab, s_diag_pacer_z_unavail,
+					s_diag_pacer_z_fixed, s_diag_pacer_z_target,
+					static_cast<double>(s_diag_pacer_raw_min_ms),
+					s_diag_pacer_raw_n ? s_diag_pacer_raw_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
+					static_cast<double>(s_diag_pacer_raw_max_ms),
+					static_cast<double>(s_diag_pacer_sm_min_ms),
+					s_diag_pacer_raw_n ? s_diag_pacer_sm_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
+					static_cast<double>(s_diag_pacer_sm_max_ms),
+					static_cast<double>(s_diag_pacer_target), s_diag_pacer_ceiling, s_diag_pacer_limit);
 				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
 					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
@@ -585,6 +668,17 @@ namespace GSLsfg
 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
 				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
 				s_diag_job_count = 0;
+				s_diag_pacer_calls = 0;
+				s_diag_pacer_want[0] = s_diag_pacer_want[1] = s_diag_pacer_want[2] = s_diag_pacer_want[3] = 0;
+				s_diag_pacer_z_ceiling = s_diag_pacer_z_first = s_diag_pacer_z_nonpos = 0;
+				s_diag_pacer_z_slow = s_diag_pacer_z_burst = s_diag_pacer_z_stab = 0;
+				s_diag_pacer_z_unavail = s_diag_pacer_z_fixed = s_diag_pacer_z_target = 0;
+				s_diag_pacer_raw_n = 0;
+				s_diag_pacer_raw_sum_ms = s_diag_pacer_sm_sum_ms = 0.0;
+				s_diag_pacer_raw_min_ms = s_diag_pacer_raw_max_ms = 0.0f;
+				s_diag_pacer_sm_min_ms = s_diag_pacer_sm_max_ms = 0.0f;
+				s_diag_pacer_target = 0.0f;
+				s_diag_pacer_ceiling = s_diag_pacer_limit = 0;
 			}
 			s_fps_window_start = now;
 			s_fps_real = 0;
@@ -2174,10 +2268,17 @@ namespace GSLsfg
 		// the plan this call just made, where it used to read the
 		// previous frame's — the plan a frame is generated under is one
 		// frame fresher, nothing more.
-		const size_t wanted = (frame_has_new_content && !s_gen_images.empty()) ?
-			s_frame_gen->WantedGenerations(
-				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages())) :
-			0;
+		// Step 3i: the same call, unfolded so the pacer's decision record
+		// can be folded into the window counters before the post. The
+		// condition, the capacity expression and the value are unchanged;
+		// frames the condition turns away still never feed the pacer.
+		size_t wanted = 0;
+		if (frame_has_new_content && !s_gen_images.empty())
+		{
+			wanted = s_frame_gen->WantedGenerations(
+				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages()));
+			NotePacerDiag(s_frame_gen->LastPacerDiag());
+		}
 
 		if (!EnsureStepWorker())
 		{

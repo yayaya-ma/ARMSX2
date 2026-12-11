@@ -19,6 +19,42 @@ namespace Vulkan
 		bool warm{};
 	};
 
+	/// Step 3i (measurement only): which branch of Plan() produced the
+	/// answer. Every early return in Plan() reads as "zero generations" to
+	/// the caller, but they mean very different things — a burst rejection
+	/// is the pacer working as designed, a stabilisation window is one bad
+	/// interval taxing the next second of frames — so the zeros are worth
+	/// attributing instead of lumping together.
+	enum class FrameGenPacerZero
+	{
+		None,         ///< generations were issued (or the fixed path returned its limit)
+		Ceiling,      ///< capacity / settings allowed nothing; the pacer reset itself
+		First,        ///< no previous frame to measure an interval against
+		NonPositive,  ///< the measured interval was not positive; stabilising
+		Slow,         ///< the measured interval implies under 10 fps; stabilising
+		Burst,        ///< the frame arrived far inside the smoothed interval
+		Stabilizing,  ///< still inside a stabilisation window an earlier frame opened
+		FixedZero,    ///< fixed-multiplier path, but the configured limit was zero
+		TargetBudget, ///< target-rate path: no budget, or the target needs no extra output yet
+		TargetCredit, ///< target-rate path: the output credit did not reach a whole extra frame
+		Unavailable,  ///< FrameGen never reached the pacer (set by FrameGen, not Plan)
+	};
+
+	/// A snapshot of one Plan() call's decision, for windowed diagnostics.
+	/// Written by Plan() on every call and read once by the caller. It
+	/// carries no behaviour: Plan() would decide identically without it.
+	struct FrameGenPacerDiag
+	{
+		FrameGenPacerZero zero = FrameGenPacerZero::None;
+		size_t generations = 0; ///< what Plan() returned
+		size_t ceiling = 0;     ///< the capacity ceiling the call worked under
+		size_t limit = 0;       ///< the generation limit in force at the decision
+		f32 target_rate = 0.0f; ///< the target the call worked under (0 = fixed multiplier)
+		f32 interval_ms = 0.0f; ///< the raw interval the call measured
+		f32 smoothed_ms = 0.0f; ///< the smoothed interval at the decision point
+		bool has_interval = false; ///< interval_ms / smoothed_ms are meaningful
+	};
+
 	/// Decides how many frames to interpolate for the frame about to be presented.
 	///
 	/// The naive alternative — always generate LsfgMultiplier-1 frames — is what makes frame
@@ -32,6 +68,9 @@ namespace Vulkan
 		[[nodiscard]] FrameGenPlan Plan(size_t capacity);
 
 		void Reset();
+
+		/// Step 3i: the most recent Plan() call's decision record.
+		[[nodiscard]] const FrameGenPacerDiag& Diag() const { return diag; }
 
 	private:
 		using Clock = std::chrono::steady_clock;
@@ -53,5 +92,6 @@ namespace Vulkan
 		size_t probe_previous_limit{};
 		size_t limit{};
 		u32 probe_failures{};
+		FrameGenPacerDiag diag;
 	};
 } // namespace Vulkan
