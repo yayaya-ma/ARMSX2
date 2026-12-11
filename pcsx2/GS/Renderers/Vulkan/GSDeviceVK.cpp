@@ -41,6 +41,11 @@ namespace
 	std::vector<RetiredBackbuffer> s_libretro_bb_retired;
 	// Comfortably beyond any libretro frontend's swapchain depth (2-3).
 	constexpr u64 kLibretroRetireFrames = 6;
+	// Step 3e (LSFG diagnostics): when DoBeginPresent last handed a swap
+	// chain image to the composition (Common::Timer clock; 0 = none). The
+	// next present SubmitCommandBuffer consumes it to time the recording
+	// interval between the two. GS thread only, like everything it feeds.
+	Common::Timer::Value s_lsfg_diag_record_start = 0;
 } // namespace
 #include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSAlphaBitLogicOp.h"
@@ -2126,6 +2131,42 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 
 void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 {
+	// Step 3e (LSFG diagnostics): for a present submit, note the recording
+	// interval (DoBeginPresent's return to this entry, from its stamp) and
+	// the whole duration of this call, on every exit below. The caller line
+	// already times the vkQueueSubmit inside; everything else here —
+	// ending the command buffers, the spin bookkeeping, the present path
+	// itself — was unmeasured. Measurement only: the stamp is consumed so
+	// a later submit cannot pick up a stale one, and nothing else changes.
+	const bool diag_present = (present_swap_chain != nullptr);
+	const Common::Timer::Value t_submitfn_start = diag_present ? Common::Timer::GetCurrentValue() : 0;
+	double diag_record_ms = 0.0;
+	if (diag_present && s_lsfg_diag_record_start != 0)
+	{
+		diag_record_ms =
+			Common::Timer::ConvertValueToMilliseconds(t_submitfn_start - s_lsfg_diag_record_start);
+		s_lsfg_diag_record_start = 0;
+	}
+	struct SubmitPresentDiagGuard
+	{
+		bool active;
+		Common::Timer::Value start;
+		double record_ms;
+		SubmitPresentDiagGuard(bool a, Common::Timer::Value s, double r)
+			: active(a)
+			, start(s)
+			, record_ms(r)
+		{
+		}
+		~SubmitPresentDiagGuard()
+		{
+			if (active)
+				GSLsfg::DiagNoteSubmitPresent(record_ms,
+					Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - start));
+		}
+	};
+	const SubmitPresentDiagGuard submit_diag{diag_present, t_submitfn_start, diag_record_ms};
+
 	// Every submit ends the pass first, and every pass end records the rows pending: their ring data belongs to this
 	// command buffer.
 	pxAssertMsg(!m_emitter || !m_emitter->AnyPending(), "Rows are pending at a submit");
@@ -2290,16 +2331,11 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		{
 			const double pwg_ms =
 				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_pwg_start);
-			// Step 3d (LSFG): no caller pre-acquire on this path. It held one of
-			// the three swap chain images for the whole record + submit of the
-			// next frame, starving the generation job's own acquires. The next
-			// frame acquires its image in DoBeginPresent instead, when it is
-			// actually needed: the acquire cache is empty by then (the wrapper
-			// cleared it before posting), so that acquire is a real one, and it
-			// stays serialised against the job's acquires by
-			// VKSwapChain::AcquireMutex(). acq therefore reports 0 on this path;
-			// the acquire cost itself shows in the swap chain's acquire stats.
-			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, 0.0, 0.0);
+			const Common::Timer::Value t_acq_start = Common::Timer::GetCurrentValue();
+			present_swap_chain->AcquireNextImage();
+			const double acq_ms =
+				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
+			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
 			return;
 		}
 
@@ -3822,14 +3858,60 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 		vkCmdEndQuery(GetCurrentCommandBuffer(), m_pipeline_statistics_query_pool, m_current_frame);
 	}
 
+	// Step 3e (LSFG diagnostics): time the rest of this function and its
+	// two unmeasured sub-segments — the UpdateFrameGeneration call (whose
+	// first act, with LSFG active, is waiting for the previous generation
+	// job) and the acquire sequence below — and note all three on every
+	// exit from here on. The acquire guard is declared after the begin
+	// guard so it is destroyed first and its segment is filled in before
+	// the begin guard reads it. Measurement only.
+	const Common::Timer::Value t_begin_start = Common::Timer::GetCurrentValue();
+	double begin_ufg_ms = 0.0;
+	double begin_acq_ms = 0.0;
+	struct BeginPresentDiagGuard
+	{
+		Common::Timer::Value start;
+		const double& ufg_ms;
+		const double& acq_ms;
+		BeginPresentDiagGuard(Common::Timer::Value s, const double& u, const double& a)
+			: start(s)
+			, ufg_ms(u)
+			, acq_ms(a)
+		{
+		}
+		~BeginPresentDiagGuard()
+		{
+			GSLsfg::DiagNoteBeginPresent(
+				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - start), ufg_ms, acq_ms);
+		}
+	};
+	const BeginPresentDiagGuard begin_diag{t_begin_start, begin_ufg_ms, begin_acq_ms};
+	struct BeginAcquireDiagGuard
+	{
+		Common::Timer::Value start;
+		double& out_ms;
+		explicit BeginAcquireDiagGuard(double& out)
+			: start(Common::Timer::GetCurrentValue())
+			, out_ms(out)
+		{
+		}
+		~BeginAcquireDiagGuard()
+		{
+			out_ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - start);
+		}
+	};
+
 	// Before anything below records a use of the swap chain: this may rebuild it.
+	const Common::Timer::Value t_ufg_start = Common::Timer::GetCurrentValue();
 	UpdateFrameGeneration();
+	begin_ufg_ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_ufg_start);
 
 	// SUBOPTIMAL is a success: the image is acquired and presentable. Adreno returns it when the
 	// compositor changes state (the touch overlay redrawing), and rebuilding the swap chain for it
 	// blanks the window, so it is rebuilt only when the surface's rotation changed (the swap chain
 	// is pre-rotated to it; see VKSwapChain::GetPreRotation). Real size changes arrive as a host
 	// resize, an Android surface change, or OUT_OF_DATE.
+	const BeginAcquireDiagGuard begin_acq_diag{begin_acq_ms};
 	VkResult res = m_resize_requested ? VK_ERROR_OUT_OF_DATE_KHR : m_swap_chain->AcquireNextImage();
 	if (res == VK_SUBOPTIMAL_KHR && m_swap_chain->HasSurfaceRotationChanged())
 		m_resize_requested = true;
@@ -3921,6 +4003,9 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 		{0, 0}, {static_cast<u32>(swap_chain_texture->GetWidth()), static_cast<u32>(swap_chain_texture->GetHeight())}};
 	vkCmdSetViewport(GetCurrentCommandBuffer(), 0, 1, &vp);
 	vkCmdSetScissor(GetCurrentCommandBuffer(), 0, 1, &scissor);
+	// Step 3e (LSFG diagnostics): stamp the start of the recording
+	// interval; the present SubmitCommandBuffer consumes it as "rec".
+	s_lsfg_diag_record_start = Common::Timer::GetCurrentValue();
 	m_is_presenting = true;
 	return PresentResult::OK;
 }

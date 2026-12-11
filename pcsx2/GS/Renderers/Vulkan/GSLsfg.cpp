@@ -291,6 +291,8 @@ namespace GSLsfg
 	u32 GetMultiplier() { return 1; }
 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
 	void DiagNoteCallerTimes(double, double, double, double) {}
+	void DiagNoteBeginPresent(double, double, double) {}
+	void DiagNoteSubmitPresent(double, double) {}
 	std::mutex& GetGraphicsQueueSubmitMutex()
 	{
 		static std::mutex mutex;
@@ -471,12 +473,35 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_pwg_ns{0};    // caller: PresentWithGeneration (gate + post since step 3c)
 		std::atomic<u64> s_diag_cacq_ns{0};   // caller: the pre-acquire after the present
 		std::atomic<u64> s_diag_fence_ns{0};  // caller: command-buffer fence waits
+		std::atomic<u64> s_diag_pres_max_ns{0}; // presenter thread: longest single vkQueuePresentKHR
+		// Step 3e: the segments the older lines could not see. The job and
+		// gacq counters are written by the step worker only (like the waits
+		// above); the path counters are written by the GS thread through
+		// the DiagNote functions further down.
+		u64 s_diag_job_ns = 0;      // step worker: post-to-completion latency, total
+		u64 s_diag_job_max_ns = 0;  // step worker: post-to-completion latency, longest
+		u32 s_diag_job_count = 0;   // step worker: jobs completed in the window
+		u64 s_diag_gacq_ns = 0;     // step worker: generation acquire stalls, total
+		u64 s_diag_gacq_max_ns = 0; // step worker: generation acquire stalls, longest
+		std::atomic<u64> s_diag_begin_ns{0};    // GS thread: DoBeginPresent, UFG to pass begin
+		std::atomic<u64> s_diag_ufg_ns{0};      // GS thread: the UpdateFrameGeneration call
+		std::atomic<u64> s_diag_bacq_ns{0};     // GS thread: DoBeginPresent's acquire sequence
+		std::atomic<u64> s_diag_rec_ns{0};      // GS thread: composition recording interval
+		std::atomic<u64> s_diag_submitfn_ns{0}; // GS thread: SubmitCommandBuffer, the whole call
 
 		u64 DiagNowNs()
 		{
 			return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 				std::chrono::steady_clock::now().time_since_epoch())
 				.count());
+		}
+
+		void DiagUpdateMax(std::atomic<u64>& slot, u64 value)
+		{
+			u64 prev = slot.load(std::memory_order_relaxed);
+			while (prev < value && !slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
+			{
+			}
 		}
 
 		/// Book frames as they reach the presentation engine and republish the rate once a
@@ -533,9 +558,33 @@ namespace GSLsfg
 					static_cast<unsigned long long>(s_diag_pwg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_cacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_fence_ns.exchange(0, std::memory_order_relaxed) / 1000000));
+				// Step 3e: where the rest of the frame cycle lives. presmax is
+				// the longest single present on the presenter thread; jobavg /
+				// jobmax are a posted job's post-to-completion latency over
+				// jobn jobs; gacq is the job's own acquire stall (split out of
+				// genloop); begin / ufg / bacq are DoBeginPresent's total, its
+				// UpdateFrameGeneration call and its acquire sequence; rec is
+				// the composition recording interval; submitfn is the whole
+				// SubmitCommandBuffer call (submit above is only the
+				// vkQueueSubmit inside it). Totals are per window, like the
+				// caller line; the maxes and the average are per call.
+				Console.WriteLn("LSFG path: presmax=%.2fms jobavg=%.2fms jobmax=%.2fms jobn=%u "
+								"gacq=%llums gacqmax=%.2fms begin=%llums ufg=%llums bacq=%llums rec=%llums submitfn=%llums.",
+					static_cast<double>(s_diag_pres_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+					s_diag_job_count ? static_cast<double>(s_diag_job_ns) / static_cast<double>(s_diag_job_count) / 1e6 : 0.0,
+					static_cast<double>(s_diag_job_max_ns) / 1e6, s_diag_job_count,
+					static_cast<unsigned long long>(s_diag_gacq_ns / 1000000),
+					static_cast<double>(s_diag_gacq_max_ns) / 1e6,
+					static_cast<unsigned long long>(s_diag_begin_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_ufg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_bacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_rec_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+					static_cast<unsigned long long>(s_diag_submitfn_ns.exchange(0, std::memory_order_relaxed) / 1000000));
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
+				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
+				s_diag_job_count = 0;
 			}
 			s_fps_window_start = now;
 			s_fps_real = 0;
@@ -1232,7 +1281,9 @@ namespace GSLsfg
 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
 			const u64 pres_start = DiagNowNs();
 			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
-			s_diag_pres_ns.fetch_add(DiagNowNs() - pres_start, std::memory_order_relaxed);
+			const u64 pres_ns = DiagNowNs() - pres_start;
+			s_diag_pres_ns.fetch_add(pres_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_pres_max_ns, pres_ns);
 			{
 				std::lock_guard lock(s_presenter_mutex);
 				s_presenter_busy = false;
@@ -1336,12 +1387,18 @@ namespace GSLsfg
 	bool s_step_done = true;
 	bool s_step_result = false;
 	bool s_step_stop = false;
+	// Step 3e: when the outstanding job was posted (DiagNowNs clock), set by
+	// the wrapper under s_step_mutex alongside the task itself; zero when
+	// no job has been posted. The worker reads its copy under the same lock
+	// when it takes the task, so the pair can never be mixed up.
+	u64 s_step_posted_ns = 0;
 
 	void StepWorkerLoop()
 	{
 		for (;;)
 		{
 			std::function<bool()> task;
+			u64 posted_ns = 0;
 			{
 				std::unique_lock lock(s_step_mutex);
 				s_step_cv.wait(lock, [] { return s_step_stop || s_step_task != nullptr; });
@@ -1353,8 +1410,21 @@ namespace GSLsfg
 				}
 				task = std::move(s_step_task);
 				s_step_task = nullptr;
+				posted_ns = s_step_posted_ns;
 			}
 			const bool result = task();
+			// Step 3e: the job's post-to-completion latency. It covers
+			// everything the job does (slot wait, generation, its presents'
+			// enqueue) plus any delay before the worker picked the task
+			// up; the pieces inside it are in the waits line.
+			if (posted_ns != 0)
+			{
+				const u64 latency_ns = DiagNowNs() - posted_ns;
+				s_diag_job_ns += latency_ns;
+				if (latency_ns > s_diag_job_max_ns)
+					s_diag_job_max_ns = latency_ns;
+				s_diag_job_count++;
+			}
 			{
 				std::lock_guard lock(s_step_mutex);
 				s_step_result = result;
@@ -1423,6 +1493,19 @@ namespace GSLsfg
 		s_diag_pwg_ns.fetch_add(static_cast<u64>(pwg_ms * 1e6), std::memory_order_relaxed);
 		s_diag_cacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
+	}
+
+	void DiagNoteBeginPresent(double total_ms, double update_fg_ms, double acquire_ms)
+	{
+		s_diag_begin_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
+		s_diag_ufg_ns.fetch_add(static_cast<u64>(update_fg_ms * 1e6), std::memory_order_relaxed);
+		s_diag_bacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
+	}
+
+	void DiagNoteSubmitPresent(double record_ms, double total_ms)
+	{
+		s_diag_rec_ns.fetch_add(static_cast<u64>(record_ms * 1e6), std::memory_order_relaxed);
+		s_diag_submitfn_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
 	}
 
 	void WaitForPendingJob()
@@ -1697,6 +1780,7 @@ namespace GSLsfg
 			// waiting for the second slot.
 			u32 image_index = 0;
 			VkResult acq;
+			const u64 gacq_start = DiagNowNs();
 			{
 				// Step 3c: the GS thread acquires the next real image at the
 				// end of the same present (the caller's pre-acquire), at the
@@ -1708,6 +1792,14 @@ namespace GSLsfg
 				acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
 					kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
 			}
+			// Step 3e: how long the job stalls at each generation acquire
+			// (AcquireMutex contention plus the call itself), split out of
+			// the genloop total it used to hide inside. The fence wait after
+			// a successful acquire stays in genloop, untimed separately.
+			const u64 gacq_ns = DiagNowNs() - gacq_start;
+			s_diag_gacq_ns += gacq_ns;
+			if (gacq_ns > s_diag_gacq_max_ns)
+				s_diag_gacq_max_ns = gacq_ns;
 			if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR)
 			{
 				if (acquired == 0)
@@ -2043,6 +2135,7 @@ namespace GSLsfg
 		{
 			std::lock_guard lock(s_step_mutex);
 			s_step_done = false;
+			s_step_posted_ns = DiagNowNs();
 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
 				real_image, slot_index, overlay_ok, wanted, guest_extent] {
 				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,

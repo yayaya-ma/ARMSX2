@@ -177,6 +177,20 @@ namespace GSLsfg
 	/// "LSFG caller:" diag line.
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms);
 
+	/// Step 3e: accumulates the GS thread's present-path segments that the
+	/// caller line does not cover (milliseconds per call): DoBeginPresent
+	/// from UpdateFrameGeneration to the present render pass (total), the
+	/// UpdateFrameGeneration call itself (whose first act is waiting for
+	/// the previous generation job), and DoBeginPresent's swap chain
+	/// acquire sequence. Reported by the "LSFG path:" diag line.
+	void DiagNoteBeginPresent(double total_ms, double update_fg_ms, double acquire_ms);
+
+	/// Step 3e: accumulates the composition recording interval (the
+	/// DoBeginPresent return to the SubmitCommandBuffer entry) and the
+	/// whole SubmitCommandBuffer duration for a present submit
+	/// (milliseconds per call). Reported by the "LSFG path:" diag line.
+	void DiagNoteSubmitPresent(double record_ms, double total_ms);
+
 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
 	/// (GSDeviceVK::SubmitCommandBuffer) and the frame-generation step worker
 	/// (PresentWithGenerationImpl). Vulkan requires external synchronisation for queue
