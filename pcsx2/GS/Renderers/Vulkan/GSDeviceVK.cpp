@@ -91,6 +91,7 @@ namespace
 
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -213,6 +214,29 @@ GSDeviceVK::~GSDeviceVK() = default;
 VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtensions* oe, bool enable_debug_utils,
 	bool enable_validation_layer)
 {
+#ifdef __APPLE__
+	// LSFG step 3p: on Apple platforms the Vulkan implementation is MoltenVK,
+	// whose synchronousQueueSubmits defaults to on (iOS 12+/macOS 10.14+).
+	// That makes vkQueueSubmit()/vkQueuePresentKHR() encode the Metal command
+	// buffer -- including swapchain drawable materialization, which waits for
+	// vsync -- on the calling thread. Measured on device (step 3o): both the
+	// GS present submit (~16.5ms) and the LSFG worker submit (~8.1ms) are
+	// quantized to multiples of the 120Hz refresh (8.3ms), and that wait is
+	// the frame-period wall. Dispatching submission processing to MoltenVK's
+	// own queue thread moves the drawable wait off our threads.
+	// (presentWithCommandBuffer is not an alternative: it has been obsolete
+	// and ignored since MoltenVK 1.0.37.)
+	// MoltenVK reads MVK_CONFIG_* environment variables once, lazily, on
+	// first use, so this must be set before any instance is created --
+	// adapter enumeration also comes through here. A value already present
+	// in the environment wins.
+	if (::setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 0) == 0)
+	{
+		Console.WriteLn("VK: MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=%s (MoltenVK async queue submits)",
+			std::getenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS"));
+	}
+#endif
+
 	ExtensionList enabled_extensions;
 	if (!SelectInstanceExtensions(&enabled_extensions, wi, oe, enable_debug_utils))
 		return VK_NULL_HANDLE;
