@@ -595,6 +595,14 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_pdrain_max_ns{0};
 		std::atomic<u32> s_diag_pdrain_n{0};
 		std::atomic<u32> s_diag_pdrain_tmo{0};
+		// Step 3u: gate passes that used the relaxed pdrain
+		// predicate — exactly one present (the pacing one) still
+		// outstanding when the gate let the GS thread through to
+		// the acquire. r1 ~= pdrain n with pdrain tot ~0 is the
+		// signature that the relaxation engaged every frame; r1
+		// near 0 means the queue was already empty and the step
+		// tested nothing.
+		std::atomic<u32> s_diag_pdrain_r1_n{0};
 		// Step 3t: presenter pacing waits (PresenterLoop holding a
 		// present back to the 120 Hz grid): how often it slept and
 		// for how long, so the pacing cost can be read against the
@@ -915,7 +923,9 @@ namespace GSLsfg
 				// in start order. Step 3l appended the gate fields (the
 				// pre-submit job wait), step 3m the pdrain fields (the
 				// presenter-queue drain after it, with tmo counting
-				// drains that hit their 100 ms bound). Step 3n removed
+				// drains that hit their 100 ms bound; step 3u adds r1,
+				// gate passes with one pacing present still
+				// outstanding under the relaxed predicate). Step 3n removed
 				// the gate fields with the job wait and crashed on
 				// device; step 3o restored both, and appends the cycle
 				// line below decomposing the remaining frame period.
@@ -926,7 +936,7 @@ namespace GSLsfg
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
-								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u "
+								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u r1=%u "
 								"pace n=%u tot=%llums max=%.1fms.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
@@ -959,6 +969,7 @@ namespace GSLsfg
 						static_cast<unsigned long long>(s_diag_pdrain_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_pdrain_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						s_diag_pdrain_tmo.exchange(0, std::memory_order_relaxed),
+						s_diag_pdrain_r1_n.exchange(0, std::memory_order_relaxed),
 						s_diag_pace_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_pace_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_pace_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
@@ -1770,13 +1781,16 @@ namespace GSLsfg
 	// pdrain by up to one interval, serially in the frame cycle.
 	// The bet is that the vending wait it buys back (one refresh,
 	// ~8.33 ms, inside the merged submit) is larger. The pdrain
-	// predicate is deliberately NOT relaxed to hide the cost:
-	// step 3m's drain-before-submit is a safety condition, and
-	// letting a paced present still be outstanding at acquire
-	// time reopens the presenter/acquire concurrency step 3n
-	// crashed on. If pacing fixes presint but the period does
-	// not move, that relaxation — with its own safety accounting
-	// — is the next candidate, not a silent part of this step.
+	// predicate was deliberately NOT relaxed in step 3t to hide
+	// the cost: step 3m's drain-before-submit is a safety
+	// condition, and letting a paced present still be
+	// outstanding at acquire time reopens a form of the
+	// presenter/acquire concurrency step 3n crashed on. On
+	// device (Build #57) pacing fixed presint and cut the
+	// vending wait, but pdrain absorbed the saving 1:1 and the
+	// period did not move, so step 3u takes that relaxation as
+	// its own step, with the safety accounting written out at
+	// WaitForPendingJobBeforeSubmit.
 	//
 	// 8.0 ms rather than the exact 8.33 ms refresh: the frontend
 	// pins its display link to 120 Hz and no refresh interval is
@@ -1817,7 +1831,9 @@ namespace GSLsfg
 			// PRESENTER_PACE_INTERVAL_NS). Busy stays set across the
 			// sleep, so pdrain and the teardown drains see the
 			// present as outstanding until it is actually issued —
-			// their predicates and meaning are unchanged.
+			// the teardown predicate is unchanged, and since step
+			// 3u this pacing present is the one outstanding
+			// present the gate predicate allows through.
 			if (!stopping && s_presenter_last_issue_ns != 0)
 			{
 				const u64 earliest_ns = s_presenter_last_issue_ns + PRESENTER_PACE_INTERVAL_NS;
@@ -2350,6 +2366,63 @@ namespace GSLsfg
 	// step attacks the segment that actually owns it. The
 	// runway stamp is consumed here, at gate entry: post to
 	// gate entry is the GS production that overlapped the job.
+	//
+	// Step 3t paced presenter issue to a 120 Hz grid and the
+	// mechanism confirmed on device (Build #57): presint minimum
+	// 8.02-8.09 ms, merged-submit vending wait (wsub call) down
+	// from ~24.5 to ~15.0 ms per frame — but pdrain grew to
+	// ~9.6 ms per frame waiting out the pacing hold, and the
+	// period stayed 25.0 ms. The wait moved 1:1 from the submit
+	// into this gate. Step 3u therefore relaxes ONLY this
+	// gate's drain predicate: it passes with at most one present
+	// still outstanding (queued or being paced/issued), instead
+	// of requiring the queue empty. The job wait in front is
+	// unchanged, and every other drain keeps the strict
+	// predicate — DrainPresenter on the decline paths and
+	// DrainPresenterForSwapChainTeardown before any swap chain
+	// destruction or rebuild still wait for empty-and-not-busy,
+	// so no present can be outstanding against a chain being
+	// torn down (the step 3k Fix1 condition).
+	//
+	// Safety accounting for the one outstanding present. What
+	// runs concurrently with it: the GS thread's acquire and
+	// composition recording, then the next job's merged submit.
+	// That differs from step 3n's crash in kind, not just
+	// degree: there the JOB was still running, so the worker's
+	// copies (blits into swap chain images, drawable
+	// materialisation at encode) and its own acquires raced the
+	// GS acquire. Here the job wait above has completed — the
+	// worker is idle at the gate and touches no swap chain
+	// image until the GS thread posts the next job, after the
+	// acquire — and the single outstanding operation is one
+	// vkQueuePresentKHR of an image whose submit already
+	// completed. Present-versus-acquire/submit concurrency of
+	// exactly that shape ran routinely in the step 3c-3l builds
+	// (async job, presenter issuing while the GS thread produced
+	// and submitted the next frame); their failure mode was the
+	// ~1 s vending block, never an acquire crash. The pacing
+	// hold makes the overlap systematic every frame rather than
+	// incidental, which is what this step measures; if it
+	// crashes in drawable handling, the distinction above is
+	// wrong and the strict predicate comes back.
+	//
+	// Bounds: at most one outstanding at the gate, the job adds
+	// two presents, so at most three are ever outstanding and
+	// the next gate re-imposes the bound — with the depth-1
+	// post gate (one job at a time) the queue cannot grow
+	// without limit, and EnqueuePresent's cap of eight is
+	// unchanged. Drawable holders at the acquire: one on
+	// screen, the one outstanding present, the image being
+	// acquired — three, the pool size, the same accounting as
+	// step 3m; the outstanding present's issue time on the
+	// pacing grid does not move, only the GS thread and worker
+	// stop waiting for it. Present order is the FIFO queue's,
+	// unchanged. The 100 ms bound and tmo counting stay: if the
+	// presenter ever falls more than one present behind, the
+	// gate waits as before and tmo records any give-up. Passes
+	// that actually used the relaxation (exactly one
+	// outstanding) are counted in the blockdiag pdrain r1
+	// field.
 	void WaitForPendingJobBeforeSubmit()
 	{
 		const u64 gate_entry_ns = DiagNowNs();
@@ -2370,10 +2443,26 @@ namespace GSLsfg
 
 		const u64 pdrain_start = DiagNowNs();
 		bool drained;
+		size_t outstanding_at_pass = 0;
 		{
 			std::unique_lock lock(s_presenter_mutex);
+			// Step 3u: relaxed predicate (see the accounting
+			// above) — at most one present outstanding, the
+			// pacing one, instead of an empty queue. The
+			// predicate runs under s_presenter_mutex, so
+			// recording the outstanding count it passed with
+			// is race-free. Notify points are unchanged:
+			// dequeue keeps the outstanding count the same,
+			// issue completion drops it and notifies.
 			drained = s_presenter_drained_cv.wait_for(lock, std::chrono::milliseconds(100),
-				[] { return s_presenter_queue.empty() && !s_presenter_busy; });
+				[&outstanding_at_pass] {
+					const size_t outstanding =
+						s_presenter_queue.size() + (s_presenter_busy ? 1u : 0u);
+					if (outstanding > 1)
+						return false;
+					outstanding_at_pass = outstanding;
+					return true;
+				});
 		}
 		const u64 pdrain_ns = DiagNowNs() - pdrain_start;
 		s_diag_pdrain_ns.fetch_add(pdrain_ns, std::memory_order_relaxed);
@@ -2381,6 +2470,8 @@ namespace GSLsfg
 		s_diag_pdrain_n.fetch_add(1, std::memory_order_relaxed);
 		if (!drained)
 			s_diag_pdrain_tmo.fetch_add(1, std::memory_order_relaxed);
+		else if (outstanding_at_pass == 1)
+			s_diag_pdrain_r1_n.fetch_add(1, std::memory_order_relaxed);
 		DiagNoteBlockEvent(11, pdrain_ns, pdrain_start + pdrain_ns);
 	}
 

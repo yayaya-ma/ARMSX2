@@ -178,6 +178,24 @@ namespace GSLsfg
 	/// three-image pool out of circulation. Acquiring after the
 	/// gate holds the image only for the composition recording
 	/// and submit that follow. The wait itself is unchanged.
+	///
+	/// Step 3t paced presenter issue to a 120 Hz grid; on
+	/// device (Build #57) presint minimum sat at the pacing
+	/// interval and the merged submit's vending wait fell from
+	/// ~24.5 to ~15.0 ms per frame, but this gate's pdrain grew
+	/// by the same ~9.6 ms waiting out the pacing hold and the
+	/// period stayed 25.0 ms. Step 3u therefore relaxes only
+	/// this gate's drain predicate to pass with at most one
+	/// present still outstanding (the pacing one). The job wait
+	/// is unchanged, and the decline-path DrainPresenter and
+	/// DrainPresenterForSwapChainTeardown keep the strict
+	/// empty-and-not-busy predicate, so teardown and decline
+	/// ordering are exactly as before. The safety accounting
+	/// (why one outstanding present with the worker idle differs
+	/// from step 3n's running-job race, drawable holder count,
+	/// queue bound) is written out at the definition; passes
+	/// that used the relaxation are counted in the blockdiag
+	/// pdrain r1 field.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3r: the GS thread's present submission, handed to frame
