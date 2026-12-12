@@ -2099,8 +2099,22 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 	// Wait for this command buffer to be completed.
 	const Common::Timer::Value t_fence_start = Common::Timer::GetCurrentValue();
 	const VkResult res = vkWaitForFences(m_device, 1, &m_frame_resources[index].fence, VK_TRUE, UINT64_MAX);
-	GSLsfg::DiagNoteCallerTimes(0.0, 0.0, 0.0,
-		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_fence_start));
+	const double fence_wait_ms =
+		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_fence_start);
+	GSLsfg::DiagNoteCallerTimes(0.0, 0.0, 0.0, fence_wait_ms);
+	// Step 3o (LSFG diagnostics): the wait's count/max and the waited
+	// submission's age at wait start, beside the caller line's total.
+	// Age separates GPU-bound (age grows past the ring depth, wait
+	// eats the difference) from submit-call-bound (age at the ring
+	// depth, wait ~0). Measurement only.
+	if (GSLsfg::IsActive())
+	{
+		const u64 stamp = m_frame_resources[index].lsfg_diag_submit_stamp;
+		GSLsfg::DiagNoteFenceWait(fence_wait_ms,
+			stamp != 0 && t_fence_start > stamp ?
+				Common::Timer::ConvertValueToMilliseconds(t_fence_start - stamp) :
+				-1.0);
+	}
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
@@ -2297,10 +2311,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// whole of this frame's production as the job's runway. Present submits
 	// only, and only while frame generation is active. Step 3m found the
 	// presenter-queue drain at this point is what actually breaks the
-	// drawable cycle (blocks gone entirely on device, Build #50), and step
-	// 3n removed the job wait from the gate, leaving only that drain: the
-	// job now overlaps this submit, bounded to one outstanding by the
-	// depth-1 post gate inside PresentWithGeneration.
+	// drawable cycle (blocks gone entirely on device, Build #50). Step
+	// 3n removed the job wait from the gate, leaving only that drain,
+	// and crashed on device (Build #51) in MoltenVK's drawable
+	// handling — the worker's presents/copies racing this thread's
+	// acquire — so step 3o restored the step 3m gate in full: job
+	// wait, then drain. The serialisation is load-bearing.
 	if (present_swap_chain && GSLsfg::IsActive())
 		GSLsfg::WaitForPendingJobBeforeSubmit();
 
@@ -2316,11 +2332,11 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	{
 		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 		// submit is serialised against the frame-generation step worker's submit
-		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Steps 3l-3m
-		// waited for the job before the present submit (above), so the two
-		// submits did not overlap on the present path; step 3n removed that
-		// job wait, so they overlap again and this lock is what serialises
-		// them, as it already did for the non-present submits.
+		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. The step
+		// 3l/3m pre-submit gate (above, restored by step 3o after step 3n
+		// crashed without its job wait) waits for the job before the present
+		// submit, so the two submits do not overlap on the present path; this
+		// lock serialises the non-present submits against the worker's.
 		std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
 		// Step 3k: stamp the lock/call boundary. The caller line's
 		// submit total has always summed the mutex wait and the
@@ -2331,11 +2347,20 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	}
 	const Common::Timer::Value t_submit_end = Common::Timer::GetCurrentValue();
 	const double submit_ms = Common::Timer::ConvertValueToMilliseconds(t_submit_end - t_submit_start);
+	// Step 3o (LSFG diagnostics): stamp this resource's submit so the
+	// fence wait that recycles it can report the submission's age.
+	// Every submit overwrites it — the fence signals after the latest
+	// one, so the latest is the age that means anything.
+	if (GSLsfg::IsActive())
+		resources.lsfg_diag_submit_stamp = t_submit_end;
 	if (diag_present && GSLsfg::IsActive())
 	{
 		GSLsfg::DiagNoteGsSubmit(
 			Common::Timer::ConvertValueToMilliseconds(t_submit_locked - t_submit_start),
 			Common::Timer::ConvertValueToMilliseconds(t_submit_end - t_submit_locked));
+		// Step 3o: the present submit's shape (command buffers carried,
+		// semaphores signalled) for the cycle line.
+		GSLsfg::DiagNotePresentSubmitShape(submit_info.commandBufferCount, submit_info.signalSemaphoreCount);
 	}
 	if (res != VK_SUCCESS)
 	{

@@ -437,6 +437,12 @@ private:
 		u64 fence_counter = 0;
 		s32 spin_id = -1;
 		u32 submit_timestamp = 0;
+		// Step 3o (LSFG diagnostics): Common::Timer stamp of this
+		// resource's last vkQueueSubmit (0 = none recorded), so the
+		// fence wait that recycles the resource can report the waited
+		// submission's age. Written and read on the GS thread only,
+		// and only while frame generation is active.
+		u64 lsfg_diag_submit_stamp = 0;
 		bool init_buffer_used = false;
 		bool needs_fence_wait = false;
 		QueryState timestamp_query_state = QueryState::None;

@@ -3,6 +3,7 @@
 
 #include "GS/GS.h" // GSConfig, for the frame-generation FIFO override below
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
+#include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
 #include "VMManager.h"
@@ -1193,6 +1194,13 @@ VkResult VKSwapChain::AcquireNextImage()
 			static_cast<unsigned long long>(ACQUIRE_TIMEOUT_NS / 1'000'000ull));
 		res = VK_ERROR_SURFACE_LOST_KHR;
 	}
+	// Step 3o (LSFG diagnostics): stamp real acquires only (the cache
+	// hit at the top returns before here), so the cycle line can time
+	// how long the image is held before the present submit. The
+	// worker's generation acquires call vkAcquireNextImageKHR
+	// directly and never stamp. Measurement only.
+	if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
+		GSLsfg::DiagNoteImageAcquired();
 	m_image_acquire_result = res;
 	return res;
 }

@@ -152,15 +152,20 @@ namespace GSLsfg
 	/// present has been issued, instead of competing with presents
 	/// still holding drawables the compositor has not released.
 	///
-	/// Step 3n: with the drain in place the blocks vanished
-	/// entirely on device (Build #50) and pdrain barely waited,
-	/// while the job wait in front of it cost ~6-8 ms per frame.
-	/// The job wait is therefore removed from this gate — only
-	/// the presenter-queue drain remains, and the job overlaps
-	/// the GS submit. The depth-1 post gate inside
-	/// PresentWithGeneration still bounds outstanding jobs to one
-	/// and still precedes every snapshot. If the ~1 s blocks
-	/// return, the job wait was load-bearing and comes back.
+	/// Step 3n removed the job wait from this gate, keeping only
+	/// the drain, to recover the ~6-8 ms per frame the wait cost.
+	/// On device (Build #51) the GS thread crashed in
+	/// vkAcquireNextImageKHR inside MoltenVK's drawable handling
+	/// (objc_release on a freed drawable): with the job running
+	/// concurrently, the worker's presents and copies race the GS
+	/// thread's acquire and MoltenVK's drawable lifecycle breaks.
+	/// Step 3o therefore restores the step 3m gate in full — job
+	/// wait, then presenter-queue drain — and the serialisation
+	/// is load-bearing for safety, not just for the drawable
+	/// cycle. What step 3o adds instead is measurement of the
+	/// remaining 25 ms frame period (the "LSFG cycle:" diag
+	/// line), so the next step can attack whichever segment
+	/// actually owns it.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3k Fix1: wait until the presenter queue is empty and no
@@ -265,12 +270,42 @@ namespace GSLsfg
 	/// report unconditionally.
 	void DiagNoteBlock(u32 kind, double ms);
 
+	/// Step 3o: the shape of one GS present submit — how many command
+	/// buffers it carried (the draw buffer alone, or the init buffer
+	/// ahead of it) and how many semaphores it signalled (rendering
+	/// finished, plus the spin semaphore when a spin follows). The
+	/// audit says composition is recorded into the same draw buffer as
+	/// the game rendering, so this is one vkQueueSubmit either way;
+	/// the counts prove how often the two-buffer form is the one
+	/// paying the ~16.5 ms call. Reported by the "LSFG cycle:" line.
+	void DiagNotePresentSubmitShape(u32 command_buffer_count, u32 signal_semaphore_count);
+
+	/// Step 3o: one GS command-buffer fence wait (milliseconds), and
+	/// the age of the submission it waited on — fence-wait start minus
+	/// that frame resource's last submit — or a negative age when no
+	/// submit stamp exists. The caller line already totals the wait;
+	/// the count, the max and the age are what separate "the GPU is
+	/// behind" (age grows, wait eats the difference) from "the submit
+	/// call itself is the cost" (age sits at the ring depth, wait
+	/// ~0). Reported by the "LSFG cycle:" line.
+	void DiagNoteFenceWait(double wait_ms, double age_ms);
+
+	/// Step 3o: stamp a real swap chain acquire (the vkAcquireNextImageKHR
+	/// inside VKSwapChain::AcquireNextImage, not a cache hit). The next
+	/// GS present submit notes how long the image was held before the
+	/// submit materialised its drawable. Reported by the
+	/// "LSFG cycle:" line.
+	void DiagNoteImageAcquired();
+
 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
 	/// (GSDeviceVK::SubmitCommandBuffer) and the frame-generation step worker
 	/// (PresentWithGenerationImpl). Vulkan requires external synchronisation for queue
 	/// access; the lock was landed (step 3a) while the design was still synchronous
-	/// and it could not contend, and since step 3f the two submits genuinely overlap
-	/// and it is load-bearing. The spin submit (GSDeviceVK::SubmitSpinCommand) is
+	/// and it could not contend. Since step 3f the submits can overlap (the
+	/// non-present submits still do; on the present path the step 3l/3m
+	/// pre-submit gate serialises them again, and step 3n proved that
+	/// serialisation load-bearing by crashing without it), and the lock is
+	/// what makes the overlapping cases safe. The spin submit (GSDeviceVK::SubmitSpinCommand) is
 	/// deliberately not covered: it runs on the GS thread only, in program order after the
 	/// GS thread's own submit. Never held across the step wait, so it cannot deadlock
 	/// against the step mutex. A stub exists for builds without LSFG.

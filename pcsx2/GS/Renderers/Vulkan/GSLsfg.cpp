@@ -298,6 +298,9 @@ namespace GSLsfg
 	void DiagNoteGsSubmit(double, double) {}
 	void DiagNoteGsAcquire(double) {}
 	void DiagNoteBlock(u32, double) {}
+	void DiagNotePresentSubmitShape(u32, u32) {}
+	void DiagNoteFenceWait(double, double) {}
+	void DiagNoteImageAcquired() {}
 	std::mutex& GetGraphicsQueueSubmitMutex()
 	{
 		static std::mutex mutex;
@@ -568,8 +571,17 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_gs_acq_max_ns{0};
 		std::atomic<u32> s_diag_gs_acq_n{0};
 		std::atomic<u64> s_diag_bacq_max_ns{0};   // GS thread: DoBeginPresent acquire, longest
-		// Step 3m: the presenter-queue drain in the pre-submit gate
-		// (WaitForPendingJobBeforeSubmit): how long
+		// Step 3l: the pre-submit backpressure wait (WaitForPendingJobBeforeSubmit
+		// only — the post gate and teardown waits are not counted here, so
+		// gate tot/max read as what the restored backpressure costs per frame).
+		// Step 3n removed these with the job wait; step 3o restored both
+		// after the job wait turned out load-bearing for safety (Build #51
+		// crashed in MoltenVK's drawable handling without it).
+		std::atomic<u64> s_diag_gate_ns{0};
+		std::atomic<u64> s_diag_gate_max_ns{0};
+		std::atomic<u32> s_diag_gate_n{0};
+		// Step 3m: the presenter-queue drain added to the same gate,
+		// after the job wait (WaitForPendingJobBeforeSubmit): how long
 		// the GS thread spent waiting for every queued present to be
 		// issued before its own present submit, and how often the
 		// 100 ms bound gave up with presents still queued (tmo). tmo
@@ -579,6 +591,61 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_pdrain_max_ns{0};
 		std::atomic<u32> s_diag_pdrain_n{0};
 		std::atomic<u32> s_diag_pdrain_tmo{0};
+
+		// Step 3o: the 25 ms frame period, decomposed. Step 3m left
+		// production at ~37-41 fps with the period split between the GS
+		// submit call (~16.5 ms/frame) and the pre-submit gate wait
+		// (~6-8 ms/frame), and step 3n proved the gate cannot simply be
+		// removed (the concurrent job crashes MoltenVK's drawable
+		// lifecycle). Before attacking either segment, this block
+		// measures what each is made of:
+		//   cb1/cb2/spinsig — the present submit's shape (command
+		//     buffers carried; spin semaphore signalled).
+		//   runway — job post to the next frame's gate entry: the GS
+		//     production that overlaps the job (pre-acquire, fence
+		//     wait, next frame's rendering, composition recording).
+		//     runway + gate is the job's effective latency budget.
+		//   imghold — real acquire to present-submit call start: how
+		//     long the swap chain image (its drawable) is held before
+		//     the submit materialises it.
+		//   fence/fage — GS command-buffer fence waits (count, max)
+		//     and the waited submission's age at wait start. Age at
+		//     the ring depth with ~0 wait means the GPU keeps up and
+		//     the submit call is CPU-side; a growing age with real
+		//     waits means GPU-bound.
+		//   pickup/jproc/genfence/jend/jenq — the job's own segments:
+		//     post-to-worker-pickup, Process recording (slot wait to
+		//     genloop), generation acquire fence waits (split out of
+		//     genloop), genloop-end to command-buffer end, and submit
+		//     end to job return (present enqueue). With slot, genloop,
+		//     w lock and w call they should sum to the job latency.
+		// GS-thread counters are atomic (noted through the DiagNote
+		// functions); the job segments follow the job/gacq precedent
+		// (worker-written, plain). Measurement only.
+		std::atomic<u32> s_diag_cyc_cb1_n{0};
+		std::atomic<u32> s_diag_cyc_cb2_n{0};
+		std::atomic<u32> s_diag_cyc_spinsig_n{0};
+		std::atomic<u64> s_diag_cyc_runway_ns{0};
+		std::atomic<u64> s_diag_cyc_runway_max_ns{0};
+		std::atomic<u32> s_diag_cyc_runway_n{0};
+		std::atomic<u64> s_diag_cyc_post_ns{0}; // GS thread: last job post (DiagNowNs clock, 0 = none)
+		std::atomic<u64> s_diag_cyc_imghold_ns{0};
+		std::atomic<u64> s_diag_cyc_imghold_max_ns{0};
+		std::atomic<u32> s_diag_cyc_imghold_n{0};
+		std::atomic<u64> s_diag_cyc_acq_ns{0}; // last real acquire stamp (DiagNowNs clock, 0 = none)
+		std::atomic<u64> s_diag_cyc_fence_ns{0};
+		std::atomic<u64> s_diag_cyc_fence_max_ns{0};
+		std::atomic<u32> s_diag_cyc_fence_n{0};
+		std::atomic<u64> s_diag_cyc_fage_ns{0};
+		std::atomic<u64> s_diag_cyc_fage_max_ns{0};
+		std::atomic<u32> s_diag_cyc_fage_n{0};
+		u64 s_diag_cyc_pickup_ns = 0;   // step worker: post to pickup, total
+		u64 s_diag_cyc_pickup_max_ns = 0;
+		u64 s_diag_cyc_jproc_ns = 0;    // step worker: Process recording segment, total
+		u64 s_diag_cyc_genfence_ns = 0; // step worker: generation acquire fence waits, total
+		u64 s_diag_cyc_genfence_max_ns = 0;
+		u64 s_diag_cyc_jend_ns = 0;     // step worker: genloop end to command-buffer end, total
+		u64 s_diag_cyc_jenq_ns = 0;     // step worker: submit end to job return, total
 
 		// One >50 ms event. kind: 0 gs-call, 1 gs-lock, 2 w-call,
 		// 3 w-lock, 4 present, 5 gs-acquire, 6 gen-acquire, 7 gs-fence,
@@ -827,12 +894,13 @@ namespace GSLsfg
 				// bound the GS thread's acquires. The blocks line then
 				// lists every >50 ms event by start time (seconds from
 				// the diag epoch, millisecond precision) and duration,
-				// in start order. Step 3m appended the pdrain fields
-				// (the presenter-queue drain in the pre-submit gate,
-				// with tmo counting drains that hit their 100 ms
-				// bound); step 3n removed the step 3l gate fields with
-				// the job wait they timed, leaving pdrain as the gate's
-				// only measurement.
+				// in start order. Step 3l appended the gate fields (the
+				// pre-submit job wait), step 3m the pdrain fields (the
+				// presenter-queue drain after it, with tmo counting
+				// drains that hit their 100 ms bound). Step 3n removed
+				// the gate fields with the job wait and crashed on
+				// device; step 3o restored both, and appends the cycle
+				// line below decomposing the remaining frame period.
 				{
 					const u32 pres_int_n = s_diag_pres_int_n.exchange(0, std::memory_order_relaxed);
 					const u32 gs_acq_n = s_diag_gs_acq_n.exchange(0, std::memory_order_relaxed);
@@ -840,7 +908,7 @@ namespace GSLsfg
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
-								"pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
+								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -865,6 +933,9 @@ namespace GSLsfg
 						gs_acq_n ? static_cast<double>(gs_acq_ns) / static_cast<double>(gs_acq_n) / 1e6 : 0.0,
 						static_cast<double>(s_diag_gs_acq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_gate_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_gate_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_gate_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						s_diag_pdrain_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_pdrain_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_pdrain_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -895,11 +966,61 @@ namespace GSLsfg
 					line += ".";
 					Console.WriteLn("%s", line.c_str());
 				}
+				// Step 3o: the frame period decomposed (see the counter
+				// block for what each segment is). Averages are per
+				// counted call; the job segments are window totals in
+				// ms, to be read against jobn and jobavg on the path
+				// line and slot/genloop on the waits line.
+				{
+					const u32 runway_n = s_diag_cyc_runway_n.exchange(0, std::memory_order_relaxed);
+					const u32 imghold_n = s_diag_cyc_imghold_n.exchange(0, std::memory_order_relaxed);
+					const u32 fence_n = s_diag_cyc_fence_n.exchange(0, std::memory_order_relaxed);
+					const u32 fage_n = s_diag_cyc_fage_n.exchange(0, std::memory_order_relaxed);
+					Console.WriteLn("LSFG cycle: cb1=%u cb2=%u spinsig=%u runway avg=%.2fms max=%.1fms n=%u "
+									"imghold avg=%.2fms max=%.1fms n=%u fence avg=%.2fms max=%.1fms n=%u "
+									"fage avg=%.2fms max=%.1fms n=%u pickup avg=%.2fms max=%.1fms "
+									"jproc=%llums genfence=%llums/%.1fms jend=%llums jenq=%llums.",
+						s_diag_cyc_cb1_n.exchange(0, std::memory_order_relaxed),
+						s_diag_cyc_cb2_n.exchange(0, std::memory_order_relaxed),
+						s_diag_cyc_spinsig_n.exchange(0, std::memory_order_relaxed),
+						runway_n ? static_cast<double>(s_diag_cyc_runway_ns.exchange(0, std::memory_order_relaxed)) /
+									   static_cast<double>(runway_n) / 1e6
+								 : 0.0,
+						static_cast<double>(s_diag_cyc_runway_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						runway_n,
+						imghold_n ? static_cast<double>(s_diag_cyc_imghold_ns.exchange(0, std::memory_order_relaxed)) /
+										static_cast<double>(imghold_n) / 1e6
+								  : 0.0,
+						static_cast<double>(s_diag_cyc_imghold_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						imghold_n,
+						fence_n ? static_cast<double>(s_diag_cyc_fence_ns.exchange(0, std::memory_order_relaxed)) /
+									  static_cast<double>(fence_n) / 1e6
+								: 0.0,
+						static_cast<double>(s_diag_cyc_fence_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						fence_n,
+						fage_n ? static_cast<double>(s_diag_cyc_fage_ns.exchange(0, std::memory_order_relaxed)) /
+									 static_cast<double>(fage_n) / 1e6
+							   : 0.0,
+						static_cast<double>(s_diag_cyc_fage_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						fage_n,
+						s_diag_job_count ? static_cast<double>(s_diag_cyc_pickup_ns) /
+											   static_cast<double>(s_diag_job_count) / 1e6
+										 : 0.0,
+						static_cast<double>(s_diag_cyc_pickup_max_ns) / 1e6,
+						static_cast<unsigned long long>(s_diag_cyc_jproc_ns / 1000000),
+						static_cast<unsigned long long>(s_diag_cyc_genfence_ns / 1000000),
+						static_cast<double>(s_diag_cyc_genfence_max_ns) / 1e6,
+						static_cast<unsigned long long>(s_diag_cyc_jend_ns / 1000000),
+						static_cast<unsigned long long>(s_diag_cyc_jenq_ns / 1000000));
+				}
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
 				s_diag_slotwait_ns = s_diag_genloop_ns = 0;
 				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
 				s_diag_job_count = 0;
+				s_diag_cyc_pickup_ns = s_diag_cyc_pickup_max_ns = 0;
+				s_diag_cyc_jproc_ns = s_diag_cyc_genfence_ns = s_diag_cyc_genfence_max_ns = 0;
+				s_diag_cyc_jend_ns = s_diag_cyc_jenq_ns = 0;
 				s_diag_pacer_calls = 0;
 				s_diag_pacer_want[0] = s_diag_pacer_want[1] = s_diag_pacer_want[2] = s_diag_pacer_want[3] = 0;
 				s_diag_pacer_z_ceiling = s_diag_pacer_z_first = s_diag_pacer_z_nonpos = 0;
@@ -1759,8 +1880,10 @@ namespace GSLsfg
 	// PresentWithGenerationImpl). Vulkan requires external synchronisation for queue access;
 	// it was landed while the GS thread still waited for the job before it could submit
 	// again, so the two submits could never overlap and the lock was uncontended. Since
-	// step 3f the GS thread no longer waits first, the submits genuinely overlap, and
-	// this lock is what makes that safe. Never held across the
+	// step 3f the submits can overlap (the non-present ones still do; the present
+	// path is serialised again by the step 3l/3m pre-submit gate, restored by
+	// step 3o after step 3n crashed without its job wait), and this lock is what
+	// makes the overlapping cases safe. Never held across the
 	// step wait (the GS thread locks it only around its own submit, the worker only around
 	// its own), so it cannot deadlock against s_step_mutex.
 	std::mutex s_graphics_queue_submit_mutex;
@@ -1796,6 +1919,16 @@ namespace GSLsfg
 				task = std::move(s_step_task);
 				s_step_task = nullptr;
 				posted_ns = s_step_posted_ns;
+			}
+			// Step 3o: post-to-pickup delay, split out of the job
+			// latency below. If this is large, the job starts late and
+			// the gate wait is partly scheduling, not job length.
+			if (posted_ns != 0)
+			{
+				const u64 pickup_ns = DiagNowNs() - posted_ns;
+				s_diag_cyc_pickup_ns += pickup_ns;
+				if (pickup_ns > s_diag_cyc_pickup_max_ns)
+					s_diag_cyc_pickup_max_ns = pickup_ns;
 			}
 			const bool result = task();
 			// Step 3e: the job's post-to-completion latency. It covers
@@ -1920,6 +2053,56 @@ namespace GSLsfg
 			s_diag_gs_call_big.fetch_add(1, std::memory_order_relaxed);
 		DiagNoteBlockEvent(1, lock_ns, now_ns > call_ns ? now_ns - call_ns : now_ns);
 		DiagNoteBlockEvent(0, call_ns, now_ns);
+		// Step 3o: how long this frame's swap chain image was held
+		// before the submit call started materialising its drawable.
+		// The acquire stamp is the last real vkAcquireNextImageKHR
+		// (DiagNoteImageAcquired); the call start is reconstructed
+		// from the note time minus the call duration. A stamp older
+		// than a second is stale (decline stretches, pauses) and is
+		// not counted.
+		const u64 acq_ns = s_diag_cyc_acq_ns.load(std::memory_order_relaxed);
+		const u64 call_start_ns = now_ns > call_ns ? now_ns - call_ns : now_ns;
+		if (acq_ns != 0 && call_start_ns > acq_ns &&
+			call_start_ns - acq_ns <= 1000ull * 1000 * 1000)
+		{
+			const u64 imghold_ns = call_start_ns - acq_ns;
+			s_diag_cyc_imghold_ns.fetch_add(imghold_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_cyc_imghold_max_ns, imghold_ns);
+			s_diag_cyc_imghold_n.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
+	// Step 3o: see GSLsfg.h.
+	void DiagNotePresentSubmitShape(u32 command_buffer_count, u32 signal_semaphore_count)
+	{
+		if (command_buffer_count >= 2)
+			s_diag_cyc_cb2_n.fetch_add(1, std::memory_order_relaxed);
+		else
+			s_diag_cyc_cb1_n.fetch_add(1, std::memory_order_relaxed);
+		if (signal_semaphore_count >= 2)
+			s_diag_cyc_spinsig_n.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	// Step 3o: see GSLsfg.h.
+	void DiagNoteFenceWait(double wait_ms, double age_ms)
+	{
+		const u64 wait_ns = static_cast<u64>(wait_ms * 1e6);
+		s_diag_cyc_fence_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_cyc_fence_max_ns, wait_ns);
+		s_diag_cyc_fence_n.fetch_add(1, std::memory_order_relaxed);
+		if (age_ms >= 0.0)
+		{
+			const u64 age_ns = static_cast<u64>(age_ms * 1e6);
+			s_diag_cyc_fage_ns.fetch_add(age_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_cyc_fage_max_ns, age_ns);
+			s_diag_cyc_fage_n.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
+	// Step 3o: see GSLsfg.h.
+	void DiagNoteImageAcquired()
+	{
+		s_diag_cyc_acq_ns.store(DiagNowNs(), std::memory_order_relaxed);
 	}
 
 	void DiagNoteGsAcquire(double acquire_ms)
@@ -2007,29 +2190,48 @@ namespace GSLsfg
 	// tmo=0). What remained as a real per-frame cost was the
 	// step 3l job wait in front of the drain: gate tot
 	// 2.5-3.2 s per window, ~6-8 ms per frame of the 25 ms
-	// frame period. This step therefore removes the job wait
-	// from this gate and keeps only the drain, letting the job
-	// overlap the GS submit. The depth-1 post gate in
-	// PresentWithGeneration still bounds outstanding jobs to
-	// one and still precedes every snapshot, so nothing piles
-	// up; the job may now enqueue its presents while the GS
-	// submit runs (present order is unchanged — generated
-	// frames then the real frame, through the same FIFO
-	// queue), and the capture-image overwrite the step 3f
-	// snapshots already accepted as bounded can happen again
-	// in the steady state. The one thing this gives up versus
-	// step 3m is the guarantee that the queue can only shrink
-	// during the drain: a still-running job can enqueue after
-	// the drain returns. If the blocks return (gscall or
-	// wcall big > 0), that guarantee was load-bearing after
-	// all and the job wait comes back; if they stay gone, the
-	// drain alone was the fix and the ~6-8 ms per frame is
-	// recovered. Deadlock: unchanged — the caller holds
-	// neither mutex, queued presents wait only on semaphores
-	// already-issued submits signal (the job enqueues only
-	// after its own submit), and the drain is bounded.
+	// frame period.
+	//
+	// Step 3n removed the job wait, keeping only the drain, and
+	// crashed on device (Build #51): the GS thread faulted in
+	// vkAcquireNextImageKHR -> MVKSwapchain::acquireNextImage ->
+	// MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable
+	// -> objc_release (EXC_BAD_ACCESS). With the job still
+	// running, the worker's presents and copies race the GS
+	// thread's acquire and MoltenVK's drawable lifecycle breaks
+	// — the serialisation this gate provides is load-bearing
+	// for safety, not only for the drawable cycle. (The crash
+	// is in the acquire, which the depth-1 post gate and the
+	// AcquireMutex already serialised against the worker's own
+	// acquires; what was NOT serialised in step 3n is the
+	// worker's present/copy activity against the GS acquire.)
+	//
+	// Step 3o therefore restores this gate to its step 3m form
+	// (job wait, then drain) and adds measurement instead of
+	// another structural change: the "LSFG cycle:" line
+	// decomposes the 25 ms period (submit shape, runway,
+	// image hold, fence wait/age, job segments) so the next
+	// step attacks the segment that actually owns it. The
+	// runway stamp is consumed here, at gate entry: post to
+	// gate entry is the GS production that overlapped the job.
 	void WaitForPendingJobBeforeSubmit()
 	{
+		const u64 gate_entry_ns = DiagNowNs();
+		const u64 post_ns = s_diag_cyc_post_ns.exchange(0, std::memory_order_relaxed);
+		if (post_ns != 0 && gate_entry_ns > post_ns &&
+			gate_entry_ns - post_ns <= 1000ull * 1000 * 1000)
+		{
+			const u64 runway_ns = gate_entry_ns - post_ns;
+			s_diag_cyc_runway_ns.fetch_add(runway_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_cyc_runway_max_ns, runway_ns);
+			s_diag_cyc_runway_n.fetch_add(1, std::memory_order_relaxed);
+		}
+		WaitForStepJobComplete();
+		const u64 gate_ns = DiagNowNs() - gate_entry_ns;
+		s_diag_gate_ns.fetch_add(gate_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_gate_max_ns, gate_ns);
+		s_diag_gate_n.fetch_add(1, std::memory_order_relaxed);
+
 		const u64 pdrain_start = DiagNowNs();
 		bool drained;
 		{
@@ -2217,6 +2419,9 @@ namespace GSLsfg
 				return true;
 			}
 		}
+		// Step 3o: the Process recording segment starts once the slot
+		// is ours (slot wait excluded; it has its own total).
+		const u64 jproc_start = DiagNowNs();
 		vkResetFences(s_vk_device, 1, &slot.fence);
 		if (slot.timed)
 		{
@@ -2330,6 +2535,7 @@ namespace GSLsfg
 		u32 acquired_index[VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		size_t acquired = 0;
 		const u64 genloop_start = DiagNowNs();
+		s_diag_cyc_jproc_ns += genloop_start - jproc_start;
 		for (size_t i = 0; i < generations && i < acquire_budget && i < VideoCore::FrameGen::MAX_GENERATIONS; i++)
 		{
 			// ★ Bounded, but NOT zero. A zero timeout looks right — an interpolated frame is a
@@ -2380,6 +2586,10 @@ namespace GSLsfg
 				kGeneratedAcquireTimeoutNs);
 			const u64 genfence_ns = DiagNowNs() - genfence_start;
 			DiagNoteBlockEvent(10, genfence_ns, genfence_start + genfence_ns);
+			// Step 3o: split out of the genloop total, like gacq.
+			s_diag_cyc_genfence_ns += genfence_ns;
+			if (genfence_ns > s_diag_cyc_genfence_max_ns)
+				s_diag_cyc_genfence_max_ns = genfence_ns;
 			if (genfence_wait != VK_SUCCESS)
 				break;
 			vkResetFences(s_vk_device, 1, &slot.acquire_fences[i]);
@@ -2454,7 +2664,8 @@ namespace GSLsfg
 
 			acquired_index[acquired++] = image_index;
 		}
-		s_diag_genloop_ns += DiagNowNs() - genloop_start;
+		const u64 genloop_end = DiagNowNs();
+		s_diag_genloop_ns += genloop_end - genloop_start;
 
 		// Only the finished-screen path borrowed the real image.
 		if (!game_res)
@@ -2471,6 +2682,9 @@ namespace GSLsfg
 			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
 			return true;
 		}
+		// Step 3o: genloop end to command-buffer end (the real-image
+		// transition back, the closing timestamp, vkEndCommandBuffer).
+		s_diag_cyc_jend_ns += DiagNowNs() - genloop_end;
 
 		if (!EnsurePresenter(present_queue))
 		{
@@ -2502,9 +2716,10 @@ namespace GSLsfg
 		// The fence is what lets this slot be reused safely N frames from now.
 		// Step 3a: the graphics queue needs external synchronisation, so this submit is
 		// serialised against the GS thread's submit in GSDeviceVK::SubmitCommandBuffer
-		// with the shared mutex (see GetGraphicsQueueSubmitMutex). Since step 3f the
-		// GS thread submits the next frame while this runs, so the lock now contends —
-		// that contention is the overlap working as intended.
+		// with the shared mutex (see GetGraphicsQueueSubmitMutex). On the present
+		// path the step 3l/3m pre-submit gate (restored by step 3o) has already
+		// waited for this job before the GS submit, so the lock contends only
+		// against the GS thread's non-present submits.
 		VkResult submit_res;
 		u64 w_lock_ns = 0;
 		u64 w_call_ns = 0;
@@ -2592,6 +2807,11 @@ namespace GSLsfg
 				&slot.done_sems[acquired], 1, swap_chain->GetSwapChainPtr(), &real_index, nullptr};
 			vkQueuePresentKHR(present_queue, &present);
 		}
+		// Step 3o: submit end to here (present enqueue; the pacing-gate
+		// log line above is one-time). Stamped before
+		// NoteFramesDisplayed so the 10 s diag printing it occasionally
+		// does is not charged to the job.
+		s_diag_cyc_jenq_ns += DiagNowNs() - w_call_end;
 		NoteFramesDisplayed(1, presented_generated);
 		return true;
 	}
@@ -2621,11 +2841,14 @@ namespace GSLsfg
 		// immediately before that submit
 		// (WaitForPendingJobBeforeSubmit). Step 3m showed the
 		// presenter-queue drain there is what breaks the drawable
-		// cycle, and step 3n removed the job wait from that gate,
-		// so this gate is once again where the job is waited for:
-		// it stays as the guarantee for the snapshots below, on
-		// every path that reaches the post, and it is what keeps
-		// the depth at exactly one job.
+		// cycle; step 3n removed the job wait from that gate and
+		// crashed in MoltenVK's drawable handling, so step 3o
+		// restored it. In the steady state the pre-submit gate has
+		// therefore already waited for the previous job by the time
+		// this gate runs, and this wait is ~0; it stays as the
+		// guarantee for the snapshots below on every path that
+		// reaches the post, and it is what keeps the depth at
+		// exactly one job.
 		WaitForStepJobComplete();
 
 		// The declines that stay synchronous. A posted job's result is
@@ -2775,6 +2998,10 @@ namespace GSLsfg
 			std::lock_guard lock(s_step_mutex);
 			s_step_done = false;
 			s_step_posted_ns = DiagNowNs();
+			// Step 3o: the runway stamp the next frame's pre-submit
+			// gate consumes (post to gate entry = overlapped GS
+			// production). Same instant as the job's own post stamp.
+			s_diag_cyc_post_ns.store(s_step_posted_ns, std::memory_order_relaxed);
 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
 				real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent, draw_rect,
 				draw_linear] {
