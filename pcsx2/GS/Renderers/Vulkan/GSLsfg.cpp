@@ -2476,7 +2476,8 @@ namespace GSLsfg
 		// fresh result and lose the image, or the pre-acquire could beat
 		// the clear and hand back this frame's cached one. The wrapper's
 		// position fixes the order: clear first, pre-acquire after. See
-		// PresentWithGeneration.
+		// PresentWithGeneration. (Step 3s removed that pre-acquire;
+		// the next acquire is DoBeginPresent's, behind the gate.)
 
 		// Nothing new to interpolate between. Pause menus, boot screens before the GS has any
 		// output, and the blank frames a fade produces all land here — inventing motion across
@@ -2700,7 +2701,11 @@ namespace GSLsfg
 				// same time as this can run; vkAcquireNextImageKHR needs the
 				// swap chain externally synchronised, so both sides take
 				// AcquireMutex() around the call. Only the call is locked —
-				// the fence wait below stays outside it.
+				// the fence wait below stays outside it. Step 3s moved the
+				// GS acquire behind the gate in DoBeginPresent, so in the
+				// steady state it no longer overlaps this job at all; the
+				// mutex stays for the paths that still can (resize
+				// recovery, blank frames).
 				std::lock_guard lock(swap_chain->AcquireMutex());
 				acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
 					kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
@@ -3043,15 +3048,15 @@ namespace GSLsfg
 			return false;
 
 		// Step 3c: the swap chain's acquire cache is cleared here, on the
-		// GS thread, instead of at job entry (where step 2 put it). The
-		// caller's pre-acquire of the next image follows this return
-		// immediately, and a posted job may only start after it has run —
-		// a clear at job entry could land after the pre-acquire and lose
-		// the fresh image, and a pre-acquire that beat the clear would
-		// hand back this frame's cached image and its un-rotated
-		// semaphore slot. From here the order is fixed: clear first, the
-		// caller's pre-acquire after, and the job's own acquires
-		// serialised against it by VKSwapChain::AcquireMutex().
+		// GS thread, instead of at job entry (where step 2 put it), so
+		// the next acquire cannot hand back this frame's cached image
+		// and its un-rotated semaphore slot. Step 3s removed the
+		// caller's pre-acquire that used to follow this return: the
+		// next frame now acquires in DoBeginPresent after the gate,
+		// and the job's own acquires are serialised against it by
+		// VKSwapChain::AcquireMutex() (and, since the gate waits for
+		// the job first, do not overlap it at all in the steady
+		// state).
 		swap_chain->ResetImageAcquireResult();
 
 		// The resize-transient frame stays the caller's as well (step

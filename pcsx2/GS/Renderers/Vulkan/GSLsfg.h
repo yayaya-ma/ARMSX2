@@ -166,6 +166,18 @@ namespace GSLsfg
 	/// remaining 25 ms frame period (the "LSFG cycle:" diag
 	/// line), so the next step can attack whichever segment
 	/// actually owns it.
+	///
+	/// Step 3s moves the call site from immediately before the
+	/// present submit to immediately before the acquire in
+	/// DoBeginPresent (and RenderBlankFrame), and drops the
+	/// caller's pre-acquire while frame generation is active:
+	/// step 3r's merged submit still paid three refresh-quantised
+	/// drawable waits per frame with imghold averaging ~25 ms —
+	/// the image reserved at the end of the previous present and
+	/// held across this gate's whole wait, a third of the
+	/// three-image pool out of circulation. Acquiring after the
+	/// gate holds the image only for the composition recording
+	/// and submit that follow. The wait itself is unchanged.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3r: the GS thread's present submission, handed to frame

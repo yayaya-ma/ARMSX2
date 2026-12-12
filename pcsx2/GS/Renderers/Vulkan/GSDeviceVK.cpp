@@ -2327,21 +2327,20 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// once a second, once generation actually ran (step 3j), collapsing
 	// production to ~5 fps. Through step 3e the frame-start wait in
 	// UpdateFrameGeneration provided this backpressure and the blocks never
-	// dominated; step 3f removed it to give the job runway. Waiting here —
-	// the last point before the GS thread touches a swap chain image again,
-	// before the submit mutex is taken — restores the backpressure with the
-	// whole of this frame's production as the job's runway. Present submits
-	// only, and only while frame generation is active. Step 3m found the
-	// presenter-queue drain at this point is what actually breaks the
+	// dominated; step 3f removed it to give the job runway. Step 3m found
+	// the presenter-queue drain in the gate is what actually breaks the
 	// drawable cycle (blocks gone entirely on device, Build #50). Step
 	// 3n removed the job wait from the gate, leaving only that drain,
 	// and crashed on device (Build #51) in MoltenVK's drawable
 	// handling — the worker's presents/copies racing this thread's
 	// acquire — so step 3o restored the step 3m gate in full: job
-	// wait, then drain. The serialisation is load-bearing.
-	if (present_swap_chain && GSLsfg::IsActive())
-		GSLsfg::WaitForPendingJobBeforeSubmit();
-	else if (!present_swap_chain)
+	// wait, then drain. The serialisation is load-bearing. Step 3s
+	// moves the gate itself to DoBeginPresent, immediately before the
+	// acquire (and RenderBlankFrame likewise), so the image is no
+	// longer reserved across the wait; by the time a present submit
+	// reaches here, the previous job has completed and every queued
+	// present has been issued, exactly as the gate here guaranteed.
+	if (!present_swap_chain)
 	{
 		// Step 3r: a non-present submit must not overtake a deferred
 		// frame's merged submit on the queue (its work may read what
@@ -2352,8 +2351,9 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// Step 3r: defer this present submission to the generation job,
 	// which submits these buffers in the same vkQueueSubmit as its
 	// own (see DeferredGsSubmit in GSLsfg.h) — one drawable vending
-	// wait per frame instead of two. The gate above has already run,
-	// so the serialisation steps 3l/3m established is unchanged; the
+	// wait per frame instead of two. The gate has already run (in
+	// DoBeginPresent since step 3s), so the serialisation steps
+	// 3l/3m established is unchanged; the
 	// decision is frame generation's (active, new content, geometry,
 	// images ready), and spin frames keep the ordinary submit
 	// because the spin semaphore's signal belongs to it.
@@ -2372,10 +2372,11 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 	// submit is serialised against the frame-generation step worker's submit
 	// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. The step
-	// 3l/3m pre-submit gate (above, restored by step 3o after step 3n
-	// crashed without its job wait) waits for the job before the present
-	// submit, so the two submits do not overlap on the present path; this
-	// lock serialises the non-present submits against the worker's.
+	// 3l/3m gate (in DoBeginPresent since step 3s, restored by step 3o
+	// after step 3n crashed without its job wait) waits for the job
+	// before the present submit, so the two submits do not overlap on
+	// the present path; this lock serialises the non-present submits
+	// against the worker's.
 	if (defer_submit)
 	{
 		// Step 3r: hand the ended buffers to frame generation; the
@@ -2453,13 +2454,14 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		{
 			const double pwg_ms =
 				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_pwg_start);
-			const Common::Timer::Value t_acq_start = Common::Timer::GetCurrentValue();
-			present_swap_chain->AcquireNextImage();
-			const double acq_ms =
-				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
-			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
-			// Step 3k: the same acquire, as total/max/count.
-			GSLsfg::DiagNoteGsAcquire(acq_ms);
+			// Step 3s: no pre-acquire of the next image here. The next
+			// frame acquires in DoBeginPresent, after the gate, so the
+			// image is not reserved across the previous job's wait
+			// (see the gate comment there). The caller line's acquire
+			// field and the blockdiag gsacq fields therefore read 0 /
+			// stay empty on LSFG frames; the acquire itself is timed
+			// by the swap chain's own acquire stats and imghold.
+			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, 0.0, 0.0);
 			return;
 		}
 
@@ -2520,8 +2522,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
-		// Credit to dxvk for the idea.
-		present_swap_chain->AcquireNextImage();
+		// Credit to dxvk for the idea. Step 3s: skipped while frame
+		// generation is active even on this decline path, so the next
+		// frame's acquire stays behind the gate in DoBeginPresent and
+		// the image is not reserved across the job wait.
+		if (!GSLsfg::IsActive())
+			present_swap_chain->AcquireNextImage();
 	}
 }
 
@@ -4093,6 +4099,31 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	const Common::Timer::Value t_ufg_start = Common::Timer::GetCurrentValue();
 	UpdateFrameGeneration();
 	begin_ufg_ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_ufg_start);
+
+	// Step 3s (LSFG): the pre-submit gate (job wait + presenter drain,
+	// steps 3l/3m, restored by 3o) moves here, immediately before the
+	// acquire, and the caller's pre-acquire at the end of the previous
+	// present is gone while frame generation is active (see
+	// SubmitCommandBuffer). Through step 3r the image was acquired at
+	// the end of the previous present and held for a whole frame
+	// period (imghold averaged ~25 ms on device) while the gate waited
+	// out the previous job in SubmitCommandBuffer; with three images
+	// in the pool, that reservation is a third of the pool held out of
+	// circulation for the entire wait, and step 3r's merged submit
+	// still paid three refresh-quantised drawable waits per frame.
+	// Acquiring only after the gate — job complete, every queued
+	// present issued — holds the image for just the composition
+	// recording and submit that follow. This is strictly more
+	// serialised than the pre-acquire it replaces, which ran
+	// concurrently with the job it had just posted; step 3d removed
+	// that pre-acquire without this gate in front of the acquire (the
+	// step 3c state, no backpressure at all) and crashed with the
+	// drawable vanishing under the worker's blit. The gate's own
+	// diag fields (gate/pdrain/runway) now measure at this point;
+	// runway loses the composition-recording segment it used to
+	// include.
+	if (GSLsfg::IsActive())
+		GSLsfg::WaitForPendingJobBeforeSubmit();
 
 	// SUBOPTIMAL is a success: the image is acquired and presentable. Adreno returns it when the
 	// compositor changes state (the touch overlay redrawing), and rebuilding the swap chain for it
@@ -7932,6 +7963,12 @@ void GSDeviceVK::RenderImGui()
 
 void GSDeviceVK::RenderBlankFrame()
 {
+	// Step 3s: same late-acquire order as DoBeginPresent — gate first,
+	// then acquire — so this present path cannot reserve an image
+	// across a running job's wait either.
+	if (GSLsfg::IsActive())
+		GSLsfg::WaitForPendingJobBeforeSubmit();
+
 	VkResult res = m_swap_chain->AcquireNextImage();
 	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 	{
