@@ -13,6 +13,15 @@ namespace CocoaTools
 {
 	bool CreateMetalLayer(WindowInfo* wi);
 	void DestroyMetalLayer(WindowInfo* wi);
+
+	/// LSFG step 3w (two-layer split): like CreateMetalLayer, but for the
+	/// generated-frame layer layered above the game view's own. On success
+	/// the retained CAMetalLayer is in wi->surface_handle (release it with
+	/// DestroyMetalLayer, exactly like the main layer); wi is otherwise a
+	/// copy of the main window's WindowInfo. Only iOS has a generated-frame
+	/// view; everywhere else this returns false and frame generation keeps
+	/// presenting generated frames through the main swap chain.
+	bool CreateGenMetalLayer(WindowInfo* wi);
 	std::optional<float> GetViewRefreshRate(const WindowInfo& wi);
 
 	/// Mark an NSMenu as the help menu

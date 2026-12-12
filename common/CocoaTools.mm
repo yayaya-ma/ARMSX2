@@ -47,6 +47,15 @@ bool CocoaTools::CreateMetalLayer(WindowInfo* wi)
 	return true;
 }
 
+bool CocoaTools::CreateGenMetalLayer(WindowInfo* wi)
+{
+	// LSFG step 3w: macOS has no generated-frame view (the two-layer split
+	// is an iOS drawable-pool workaround), so there is no second layer to
+	// hand out and the caller falls back to the single swap chain.
+	(void)wi;
+	return false;
+}
+
 void CocoaTools::DestroyMetalLayer(WindowInfo* wi)
 {
 	if (![NSThread isMainThread])

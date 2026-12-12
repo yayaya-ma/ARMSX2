@@ -12,8 +12,28 @@
 
 #import "ARMSX2GameView.h"
 
+// LSFG step 3w (two-layer split, slices a+b): the generated-frame view.
+// CAMetalLayer-backed exactly like the game view, so Core Animation gives
+// it a drawable pool of its own (maximumDrawableCount=3, measured in step
+// 3v). Generated frames present into this layer while real frames keep
+// presenting into the game view's layer below it, halving each pool's
+// demand from two drawables per frame to one. It is a subview of the game
+// view so it stays below the external touch/UI overlays by construction,
+// and it never takes touches itself. Through slice b it stays hidden:
+// the slice only measures whether the production period shrinks when the
+// generated presents leave the real frame's pool, so the screen shows
+// real frames only. The hidden toggle that alternates the two layers on
+// screen is slice c.
+@interface ARMSX2GenView : UIView
+@end
+
+@implementation ARMSX2GenView
++ (Class)layerClass { return [CAMetalLayer class]; }
+@end
+
 @interface ARMSX2GameView ()
 @property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
+@property (nonatomic, strong) ARMSX2GenView *armsx2GenViewStorage;
 @end
 
 #pragma mark - ARMSX2GameView
@@ -36,8 +56,26 @@
         // showed MoltenVK flipping framebufferOnly 1->0 while leaving
         // presentsWithTransaction alone.
         [self armsx2ApplyNativeContentScale];
+        [self armsx2EnsureGenView];
     }
     return self;
+}
+- (UIView *)armsx2GenView {
+    [self armsx2EnsureGenView];
+    return self.armsx2GenViewStorage;
+}
+- (void)armsx2EnsureGenView {
+    if (self.armsx2GenViewStorage)
+        return;
+    ARMSX2GenView *gen = [[ARMSX2GenView alloc] initWithFrame:self.bounds];
+    gen.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    gen.userInteractionEnabled = NO;
+    gen.opaque = YES;
+    gen.backgroundColor = [UIColor blackColor];
+    gen.hidden = YES;
+    [self addSubview:gen];
+    self.armsx2GenViewStorage = gen;
+    [self armsx2ApplyNativeContentScale];
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
@@ -88,6 +126,14 @@
     self.contentScaleFactor = scale;
     self.layer.contentsScale = scale;
     ((CAMetalLayer*)self.layer).contentsScale = scale;
+    // Step 3w: the generated-frame layer must match the game layer's
+    // scale exactly, or its swap chain geometry would differ from the
+    // real frame's and GSLsfg would fall back to the single chain.
+    if (self.armsx2GenViewStorage) {
+        self.armsx2GenViewStorage.contentScaleFactor = scale;
+        self.armsx2GenViewStorage.layer.contentsScale = scale;
+        ((CAMetalLayer*)self.armsx2GenViewStorage.layer).contentsScale = scale;
+    }
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -99,6 +145,12 @@
     CAMetalLayer *mtl = (CAMetalLayer *)self.layer;
     mtl.drawableSize = CGSizeMake(self.bounds.size.width * scale,
                                    self.bounds.size.height * scale);
+    // Step 3w: keep the generated-frame view glued to the game view —
+    // same frame, same drawableSize — so both swap chains always share
+    // one geometry (see armsx2ApplyNativeContentScale).
+    [self armsx2EnsureGenView];
+    self.armsx2GenViewStorage.frame = self.bounds;
+    ((CAMetalLayer *)self.armsx2GenViewStorage.layer).drawableSize = mtl.drawableSize;
     int w = std::max(1, (int)(self.bounds.size.width * scale + 0.5));
     int h = std::max(1, (int)(self.bounds.size.height * scale + 0.5));
     float s = (float)scale;

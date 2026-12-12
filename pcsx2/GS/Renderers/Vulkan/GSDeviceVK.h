@@ -683,6 +683,13 @@ public:
 
 private:
 	std::unique_ptr<VKSwapChain> m_swap_chain;
+	// LSFG step 3w (two-layer split): the generated-frame swap chain on
+	// its own CAMetalLayer, owned here so its creation, resize and
+	// teardown share the main chain's paths and presenter drains. Null
+	// whenever frame generation is off, unavailable, above x2, or the
+	// second layer/chain could not be created — GSLsfg then presents
+	// generated frames through m_swap_chain as before.
+	std::unique_ptr<VKSwapChain> m_gen_swap_chain;
 	bool m_resize_requested = false;
 	bool m_is_presenting = false;
 
@@ -927,6 +934,14 @@ private:
 	/// a recorded command buffer uses the swap chain.
 	void UpdateFrameGeneration();
 	bool RebuildSwapChainForFrameGeneration();
+
+	/// Step 3w: create the generated-frame swap chain if it is missing
+	/// or its geometry no longer matches the main chain's, destroying a
+	/// mismatched one first (after waiting for the generation job and
+	/// draining the presenter, whose queued jobs carry its handle).
+	/// Returns whether a usable chain exists afterwards; false is not
+	/// fatal — frame generation falls back to the main chain.
+	bool EnsureGenSwapChain();
 
 	void DestroyResources();
 

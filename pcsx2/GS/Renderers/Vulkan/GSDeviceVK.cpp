@@ -18,6 +18,8 @@
 #include "GS/Renderers/Vulkan/VKLibretro.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 
+#include "common/CocoaTools.h" // step 3w: generated-frame layer (Apple only; empty elsewhere)
+
 // Libretro presentation backbuffers: the frontend samples the published
 // VkImageView asynchronously (including cached-frame replays long after the
 // present), so it must never point at a pooled texture that GSDeviceVK can
@@ -3659,6 +3661,9 @@ void GSDeviceVK::Destroy()
 		RemotePlayRelease(true);
 #endif
 
+	// Step 3w: the generated-frame chain goes with the main one, while
+	// the device it was created against is still alive.
+	m_gen_swap_chain.reset();
 	m_swap_chain.reset();
 
 	if (m_device != VK_NULL_HANDLE)
@@ -3749,6 +3754,11 @@ bool GSDeviceVK::UpdateWindow()
 	}
 
 	m_window_info = m_swap_chain->GetWindowInfo();
+	// Step 3w: bring the generated-frame chain up with the main one
+	// when frame generation is already enabled; UpdateFrameGeneration
+	// covers the enabled-later case. Failure only loses the split.
+	if (GSConfig.LsfgEnabled && GSConfig.LsfgMultiplier == 2)
+		EnsureGenSwapChain();
 	RenderBlankFrame();
 	InvalidateCachedState();
 	SetInitialState(m_current_command_buffer);
@@ -3791,6 +3801,16 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 		return;
 	}
 
+	// Step 3w: the generated-frame chain follows the same resize, under
+	// the same presenter drain above. A failed resize drops it; the
+	// next UpdateFrameGeneration recreates it or falls back.
+	if (m_gen_swap_chain &&
+		!m_gen_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+	{
+		Console.Error("[LSFG step3w] failed to resize the generated-frame swap chain; dropping it.");
+		m_gen_swap_chain.reset();
+	}
+
 	m_window_info = m_swap_chain->GetWindowInfo();
 }
 
@@ -3807,9 +3827,12 @@ DisplayRotation GSDeviceVK::GetSurfacePreRotation() const
 void GSDeviceVK::DestroySurface()
 {
 	// Step 3k Fix1: drain the LSFG presenter queue before the chain
-	// goes away (see AcquireWindow).
+	// goes away (see AcquireWindow). Step 3w: the drain covers both
+	// chains — the presenter queue is shared and its jobs carry either
+	// chain's handle.
 	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
+	m_gen_swap_chain.reset();
 	m_swap_chain.reset();
 }
 
@@ -3869,7 +3892,17 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	if (!m_swap_chain->SetPresentMode(present_mode))
 	{
 		pxFailRel("Failed to update swap chain present mode.");
+		// Step 3w: the generated-frame chain does not outlive the main
+		// chain it mirrors.
+		m_gen_swap_chain.reset();
 		m_swap_chain.reset();
+	}
+	else if (m_gen_swap_chain && !m_gen_swap_chain->SetPresentMode(present_mode))
+	{
+		// Step 3w: same present mode on both chains, under the same
+		// drain; a failure drops only the split.
+		Console.Error("[LSFG step3w] failed to update the generated-frame present mode; dropping it.");
+		m_gen_swap_chain.reset();
 	}
 }
 
@@ -3907,6 +3940,16 @@ void GSDeviceVK::UpdateFrameGeneration()
 			GSLsfg::WaitForPendingJob();
 			GSLsfg::Shutdown();
 		}
+		// Step 3w: no frame generation, no second chain. The presenter
+		// may still hold generated presents against it, so drain
+		// before destroying, exactly as on the teardown paths. This
+		// runs once on the disabling frame; the chain is null after.
+		if (m_gen_swap_chain)
+		{
+			GSLsfg::DrainPresenterForSwapChainTeardown();
+			WaitForGPUIdle();
+			m_gen_swap_chain.reset();
+		}
 		return;
 	}
 
@@ -3918,7 +3961,91 @@ void GSDeviceVK::UpdateFrameGeneration()
 			return;
 	}
 
-	GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
+	// Step 3w: the split is x2-only (x3/x4 generated demand would
+	// exceed the second pool), so above x2 the chain is simply not
+	// handed over and generated frames stay on the main chain. It is
+	// kept allocated across multiplier changes to avoid recreate
+	// churn; Initialize treats the pointer change as a configuration
+	// change either way.
+	if (GSConfig.LsfgMultiplier == 2)
+		EnsureGenSwapChain();
+	GSLsfg::Initialize(m_swap_chain.get(),
+		GSConfig.LsfgMultiplier == 2 ? m_gen_swap_chain.get() : nullptr, GSConfig.LsfgMultiplier);
+}
+
+bool GSDeviceVK::EnsureGenSwapChain()
+{
+	// Step 3w (two-layer split, slices a+b): the generated-frame chain
+	// on its own CAMetalLayer. Creation is attempted only when the
+	// chain is missing or mismatched, and every failure path leaves
+	// m_gen_swap_chain null so Initialize falls back to presenting
+	// generated frames through the main chain — the split must never
+	// take frame generation (or the renderer) down with it.
+	if (!m_swap_chain)
+		return false;
+
+	if (m_gen_swap_chain)
+	{
+		if (m_gen_swap_chain->GetImageWidth() == m_swap_chain->GetImageWidth() &&
+			m_gen_swap_chain->GetImageHeight() == m_swap_chain->GetImageHeight())
+		{
+			return true; // steady state; nothing to do
+		}
+		// Geometry drifted (a resize recovery rebuilt only the main
+		// chain): destroy and recreate below. Queued presents carry
+		// the old handle, so drain first, as on every teardown path.
+		GSLsfg::DrainPresenterForSwapChainTeardown();
+		WaitForGPUIdle();
+		m_gen_swap_chain.reset();
+	}
+
+#if defined(__APPLE__)
+	// Creating a surface and swap chain while the generation job runs
+	// would race its submits and presents on the same device; wait for
+	// it here. This is a once-per-enable (or once-per-resize) wait on
+	// a change path, not a per-frame cost: the steady state returned
+	// above.
+	GSLsfg::WaitForPendingJob();
+
+	WindowInfo gen_wi = m_window_info;
+	gen_wi.surface_handle = nullptr; // CreateGenMetalLayer fills it with the generated layer
+	if (!CocoaTools::CreateGenMetalLayer(&gen_wi))
+	{
+		Console.Error("[LSFG step3w] no generated-frame layer; generated frames stay on the main chain.");
+		return false;
+	}
+
+	VkSurfaceKHR surface = VKSwapChain::CreateVulkanSurface(m_instance, m_physical_device, &gen_wi);
+	if (surface == VK_NULL_HANDLE)
+	{
+		Console.Error("[LSFG step3w] failed to create the generated-frame surface; "
+					  "generated frames stay on the main chain.");
+		CocoaTools::DestroyMetalLayer(&gen_wi);
+		return false;
+	}
+
+	// Same present mode the main chain resolved to (FIFO while frame
+	// generation is on), and exactly 3 images: the FIFO base of 2
+	// would clamp the pool below the layer's drawable count and
+	// remove the slack the split exists to create.
+	m_gen_swap_chain = VKSwapChain::Create(gen_wi, surface, m_swap_chain->GetPresentMode(), std::nullopt,
+		3, true);
+	if (!m_gen_swap_chain)
+	{
+		Console.Error("[LSFG step3w] failed to create the generated-frame swap chain; "
+					  "generated frames stay on the main chain.");
+		return false;
+	}
+
+	Console.WriteLn("[LSFG step3w] generated-frame swap chain created: images=%u extra=%u %ux%u "
+					"(layer hidden).",
+		m_gen_swap_chain->GetImageCount(), m_gen_swap_chain->GetExtraAcquirableImages(),
+		m_gen_swap_chain->GetImageWidth(), m_gen_swap_chain->GetImageHeight());
+	return true;
+#else
+	// No generated-frame view off Apple platforms; single chain.
+	return false;
+#endif
 }
 
 bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
@@ -3961,6 +4088,16 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 		// AcquireNextImage() will fail, and we'll recreate the surface.
 		Console.Error("LSFG: failed to rebuild the swap chain. Next present will fail.");
 		return false;
+	}
+
+	// Step 3w: an existing generated-frame chain is rebuilt to the same
+	// present mode under the same drain above (its requested image
+	// count rides along on the chain). A missing one is created by
+	// EnsureGenSwapChain in UpdateFrameGeneration, right after this.
+	if (m_gen_swap_chain && !m_gen_swap_chain->RebuildSwapChain(present_mode))
+	{
+		Console.Error("[LSFG step3w] failed to rebuild the generated-frame swap chain; dropping it.");
+		m_gen_swap_chain.reset();
 	}
 
 	m_window_info = m_swap_chain->GetWindowInfo();

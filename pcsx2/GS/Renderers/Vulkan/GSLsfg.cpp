@@ -284,7 +284,7 @@ namespace GSLsfg
 // (and always answer NotCompiledIn), so only the parts that would need the library are stubbed.
 namespace GSLsfg
 {
-	bool Initialize(VKSwapChain*, u32) { return false; }
+	bool Initialize(VKSwapChain*, VKSwapChain*, u32) { return false; }
 	void Shutdown() {}
 	void WaitForPendingJob() {}
 	void WaitForPendingJobBeforeSubmit() {}
@@ -330,6 +330,15 @@ namespace GSLsfg
 
 		bool s_active = false;
 		u32 s_multiplier = 1;
+		// Step 3w (two-layer split): the generated-frame swap chain
+		// Initialize accepted, or nullptr for the single-chain path.
+		// Owned by GSDeviceVK; set only on a full Initialize, cleared
+		// by Shutdown, and read by the job (destination chain) and the
+		// wrapper (pacer capacity). Every path that destroys it drains
+		// the job and presenter first, and a recreated chain arrives
+		// through Initialize again — a changed pointer is a changed
+		// configuration there, never a silent swap under a running job.
+		VKSwapChain* s_gen_swap_chain = nullptr;
 		u8 s_flow_scale_percent = 100;
 		bool s_performance_requested = false;
 		bool s_fp16_requested = false;
@@ -1515,6 +1524,7 @@ namespace GSLsfg
 
 		s_active = false;
 		s_multiplier = 1;
+		s_gen_swap_chain = nullptr;
 		s_performance_requested = false;
 		s_fp16_requested = false;
 		s_fp16_active.store(false, std::memory_order_relaxed);
@@ -1533,7 +1543,7 @@ namespace GSLsfg
 		ResetPacing();
 	}
 
-	bool Initialize(VKSwapChain* swap_chain, u32 multiplier)
+	bool Initialize(VKSwapChain* swap_chain, VKSwapChain* gen_swap_chain, u32 multiplier)
 	{
 		if (!swap_chain || !g_gs_device || !IsAvailable())
 			return false;
@@ -1554,8 +1564,23 @@ namespace GSLsfg
 		const VkExtent2D extent = {swap_chain->GetImageWidth(), swap_chain->GetImageHeight()};
 		const VkFormat format = swap_chain->GetTextureFormat();
 
+		// Step 3w: the generated-frame chain is usable only at x2 (one
+		// generated frame per real frame is what its pool has room
+		// for), with the main chain's exact geometry and format (the
+		// copy, blit and overlay paths assume one extent/format), and
+		// with an image to spare beyond the one being presented.
+		// Anything else falls back to the single chain; the reads here
+		// are build-time constants, safe under a running job like the
+		// geometry reads above.
+		VKSwapChain* const usable_gen_chain =
+			(gen_swap_chain && multiplier == 2 && gen_swap_chain->GetImageWidth() == extent.width &&
+				gen_swap_chain->GetImageHeight() == extent.height && gen_swap_chain->GetTextureFormat() == format &&
+				gen_swap_chain->GetExtraAcquirableImages() >= 1) ?
+				gen_swap_chain :
+				nullptr;
+
 		if (s_active && extent.width == s_extent.width && extent.height == s_extent.height &&
-			format == s_format && multiplier == s_multiplier &&
+			format == s_format && multiplier == s_multiplier && usable_gen_chain == s_gen_swap_chain &&
 			GSConfig.LsfgPerformance == s_performance_requested && GSConfig.LsfgFp16 == s_fp16_requested &&
 			flow_scale_percent == s_flow_scale_percent)
 		{
@@ -1652,10 +1677,27 @@ namespace GSLsfg
 
 		s_frame_index = 0;
 		s_active = true;
+		s_gen_swap_chain = usable_gen_chain;
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
 		Console.WriteLn("LSFG: frame generation active (%ux, %ux%u).", multiplier, extent.width, extent.height);
+		// Step 3w: which destination the generated frames take is the
+		// slice's independent variable, so say it in the log either
+		// way — a silent fallback would read as a failed experiment.
+		if (s_gen_swap_chain)
+		{
+			Console.WriteLn("[LSFG step3w] generated frames present through the second chain "
+							"(images=%u extra=%u, layer hidden).",
+				s_gen_swap_chain->GetImageCount(), s_gen_swap_chain->GetExtraAcquirableImages());
+		}
+		else if (gen_swap_chain)
+		{
+			Console.WriteLn("[LSFG step3w] second chain not usable (multiplier=%u, gen %ux%u extra=%u); "
+							"generated frames stay on the main chain.",
+				multiplier, gen_swap_chain->GetImageWidth(), gen_swap_chain->GetImageHeight(),
+				gen_swap_chain->GetExtraAcquirableImages());
+		}
 		return true;
 	}
 
@@ -2781,10 +2823,27 @@ namespace GSLsfg
 			s_init_failed.store(true, std::memory_order_relaxed);
 		}
 
+		// Step 3w (two-layer split): the generated frames' destination
+		// chain. With a usable second chain (Initialize validated x2,
+		// geometry, format and spare image) every generated acquire,
+		// copy, overlay and present below goes through it, so its
+		// drawable pool carries one generated frame per real frame
+		// instead of sharing the real frame's pool at two per frame
+		// with zero slack. The geometry is re-checked here because a
+		// resize recovery can rebuild the main chain between
+		// Initialize and this job; a mismatched second chain falls
+		// back to the main chain for this frame rather than copying
+		// into the wrong extent. Real-frame paths keep swap_chain.
+		VKSwapChain* const dst_chain =
+			(s_gen_swap_chain && s_multiplier == 2 && s_gen_swap_chain->GetImageWidth() == s_extent.width &&
+				s_gen_swap_chain->GetImageHeight() == s_extent.height) ?
+				s_gen_swap_chain :
+				swap_chain;
+
 		// ★ The budget is what Vulkan allows us to HOLD, not the image count. Using
 		// GetImageCount() - 1 here is what crashed the driver: with min=3 and 3 images the real
 		// budget is zero, and acquiring anyway is undefined behaviour rather than a failed call.
-		const size_t acquire_budget = swap_chain->GetExtraAcquirableImages();
+		const size_t acquire_budget = dst_chain->GetExtraAcquirableImages();
 		const size_t per_frame_images = std::max<u32>(s_multiplier, 2u) - 1u;
 		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
 		// Step 3c: `wanted` arrives from the GS thread, which asked the pacer
@@ -2836,8 +2895,8 @@ namespace GSLsfg
 				// steady state it no longer overlaps this job at all; the
 				// mutex stays for the paths that still can (resize
 				// recovery, blank frames).
-				std::lock_guard lock(swap_chain->AcquireMutex());
-				acq = vkAcquireNextImageKHR(s_vk_device, swap_chain->GetSwapChain(),
+				std::lock_guard lock(dst_chain->AcquireMutex());
+				acq = vkAcquireNextImageKHR(s_vk_device, dst_chain->GetSwapChain(),
 					kGeneratedAcquireTimeoutNs, VK_NULL_HANDLE, slot.acquire_fences[i], &image_index);
 			}
 			// Step 3e: how long the job stalls at each generation acquire
@@ -2855,7 +2914,7 @@ namespace GSLsfg
 					s_diag_last_acquire = static_cast<int>(acq);
 				break; // nothing free, out of date, or lost — still present the real frame
 			}
-			if (image_index >= swap_chain->GetImageCount())
+			if (image_index >= dst_chain->GetImageCount())
 				break;
 
 			// Block until the image is genuinely ours before recording anything that touches it.
@@ -2880,7 +2939,7 @@ namespace GSLsfg
 			s_frame_gen->GenerateInto(*s_device, cmdbuf, *gen.image, gen.view, i);
 			// The pass leaves our image in GENERAL. Copy it into the acquired swap chain image,
 			// then hand that back to the presentation engine.
-			VkImage dst = swap_chain->GetImage(image_index);
+			VkImage dst = dst_chain->GetImage(image_index);
 			TransitionImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 			TransitionImage(slot.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -2926,7 +2985,7 @@ namespace GSLsfg
 			}
 
 			const VkFramebuffer overlay_fb = (game_res && !slot.overlay_draws.empty()) ?
-												 swap_chain->GetTexture(image_index)->GetFramebuffer(false) :
+												 dst_chain->GetTexture(image_index)->GetFramebuffer(false) :
 												 VK_NULL_HANDLE;
 			if (overlay_fb != VK_NULL_HANDLE)
 			{
@@ -3097,14 +3156,14 @@ namespace GSLsfg
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
-			if (!EnqueuePresent({swap_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]}))
+			if (!EnqueuePresent({dst_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]}))
 			{
 				// The presenter is stopping (shutdown on this same thread makes
 				// this unreachable in practice): present directly, waiting on
 				// the same semaphore the job would have, so the signal is still
 				// consumed exactly once.
 				const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
-					&slot.done_sems[i], 1, swap_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
+					&slot.done_sems[i], 1, dst_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
 				if (vkQueuePresentKHR(present_queue, &present) != VK_SUCCESS)
 					break;
 			}
@@ -3296,8 +3355,14 @@ namespace GSLsfg
 		size_t wanted = 0;
 		if (frame_has_new_content && !s_gen_images.empty())
 		{
+			// Step 3w: capacity is the destination chain's spare-image
+			// count — the second chain's when the split is in effect,
+			// the main chain's otherwise. s_gen_swap_chain is only set
+			// when Initialize validated it (x2, spare image >= 1), and
+			// the gate above means it cannot change under this read.
+			VKSwapChain* const dst_chain = s_gen_swap_chain ? s_gen_swap_chain : swap_chain;
 			wanted = s_frame_gen->WantedGenerations(
-				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages()));
+				std::min<size_t>(s_multiplier - 1u, dst_chain->GetExtraAcquirableImages()));
 			NotePacerDiag(s_frame_gen->LastPacerDiag());
 		}
 

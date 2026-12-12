@@ -55,8 +55,20 @@ public:
 
 	// Create a new swap chain from a pre-existing surface. The swap chain owns the surface from here on,
 	// and destroys it if creation fails, so the caller must not destroy it after this call.
+	//
+	// LSFG step 3w (two-layer split): requested_image_count, when non-zero,
+	// is the exact image count to ask for (still clamped to the surface's
+	// min/max), replacing both the present-mode base count and the
+	// frame-generation extra-image logic; the generated-frame chain asks
+	// for 3 so its pool matches the layer's drawable pool instead of
+	// clamping to the FIFO base of 2. use_gen_metal_layer marks the chain
+	// as presenting into the generated-frame CAMetalLayer, so surface
+	// recreation re-acquires that layer (CocoaTools::CreateGenMetalLayer)
+	// instead of the game view's. Both default to the historical
+	// behaviour, so existing callers are unchanged.
 	static std::unique_ptr<VKSwapChain> Create(const WindowInfo& wi, VkSurfaceKHR surface, VkPresentModeKHR present_mode,
-		std::optional<bool> exclusive_fullscreen_control);
+		std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count = 0,
+		bool use_gen_metal_layer = false);
 
 	/// Returns the Vulkan present mode for a given vsync mode that is compatible with this device.
 	static bool SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mode, VkPresentModeKHR* present_mode);
@@ -149,7 +161,8 @@ public:
 
 private:
 	VKSwapChain(const WindowInfo& wi, VkSurfaceKHR surface, VkPresentModeKHR present_mode,
-		std::optional<bool> exclusive_fullscreen_control);
+		std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count = 0,
+		bool use_gen_metal_layer = false);
 
 	static std::optional<VkSurfaceFormatKHR> SelectSurfaceFormat(VkSurfaceKHR surface);
 	static bool SurfaceListsNoFormats(VkSurfaceKHR surface);
@@ -188,6 +201,12 @@ private:
 
 	std::optional<VkResult> m_image_acquire_result;
 	std::optional<bool> m_exclusive_fullscreen_control;
+
+	// Step 3w: see Create(). Kept on the chain so every recreation path
+	// (resize, present-mode change, surface recreation) re-asks for the
+	// same image count and the same layer.
+	u32 m_requested_image_count = 0;
+	bool m_use_gen_metal_layer = false;
 
 	std::mutex m_acquire_mutex;
 };

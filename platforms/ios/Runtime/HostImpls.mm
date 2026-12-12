@@ -760,6 +760,63 @@ namespace CocoaTools {
         return true;
     }
 
+    // LSFG step 3w (two-layer split, slices a+b): the generated-frame
+    // counterpart of CreateMetalLayer above. wi is a copy of the main
+    // window's WindowInfo with surface_handle cleared; on success the
+    // generated view's CAMetalLayer is retained into surface_handle,
+    // under the same contract (VKSwapChain hands it to
+    // vkCreateMetalSurfaceEXT, DestroyMetalLayer releases it). The
+    // generated view is the game view's hidden subview (ARMSX2GameView),
+    // so its layer has a drawable pool of its own; that separation is
+    // the whole point of the split. Signature must match
+    // common/CocoaTools.h, as with CreateMetalLayer.
+    bool CreateGenMetalLayer(WindowInfo* wi) {
+        if (wi->surface_handle) return true;
+
+        __block void* layer = nullptr;
+        __block BOOL gen_hidden = NO;
+        void (^fetchLayer)(void) = ^{
+            UIView* view = (__bridge UIView*)wi->window_handle;
+            if (![view isKindOfClass:[ARMSX2GameView class]]) view = g_gameRenderView;
+            UIView* gen = view ? [(ARMSX2GameView*)view armsx2GenView] : nil;
+            CALayer* backing = gen ? [gen layer] : nil;
+            if ([backing isKindOfClass:[CAMetalLayer class]]) {
+                layer = (__bridge_retained void*)backing;
+                gen_hidden = gen.hidden;
+            }
+        };
+        if ([NSThread isMainThread]) {
+            fetchLayer();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), fetchLayer);
+        }
+        if (!layer) {
+            Console.Error("CocoaTools::CreateGenMetalLayer: no generated-frame CAMetalLayer");
+            return false;
+        }
+
+        // Step 3w measurement: the generated layer's pool size is one of
+        // the two unknowns the slice discriminates (the other is whether
+        // hidden presents release), so log its actual properties in the
+        // same form as the step 3v main-layer line.
+        {
+            CAMetalLayer* mtl = (__bridge CAMetalLayer*)layer;
+            Console.WriteLn("[LSFG step3w] gen layer: maximumDrawableCount=%lu "
+                            "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
+                            "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f hidden=%d",
+                (unsigned long)mtl.maximumDrawableCount,
+                (int)mtl.allowsNextDrawableTimeout,
+                (int)mtl.presentsWithTransaction,
+                (int)mtl.framebufferOnly,
+                (unsigned long)mtl.pixelFormat,
+                mtl.drawableSize.width, mtl.drawableSize.height,
+                (int)gen_hidden);
+        }
+
+        wi->surface_handle = layer;
+        return true;
+    }
+
     void DestroyMetalLayer(WindowInfo* wi) {
         if (wi->surface_handle) {
             CFRelease(wi->surface_handle);
