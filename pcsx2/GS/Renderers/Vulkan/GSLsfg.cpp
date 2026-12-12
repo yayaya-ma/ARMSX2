@@ -568,14 +568,8 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_gs_acq_max_ns{0};
 		std::atomic<u32> s_diag_gs_acq_n{0};
 		std::atomic<u64> s_diag_bacq_max_ns{0};   // GS thread: DoBeginPresent acquire, longest
-		// Step 3l: the pre-submit backpressure wait (WaitForPendingJobBeforeSubmit
-		// only — the post gate and teardown waits are not counted here, so
-		// gate tot/max read as what the restored backpressure costs per frame).
-		std::atomic<u64> s_diag_gate_ns{0};
-		std::atomic<u64> s_diag_gate_max_ns{0};
-		std::atomic<u32> s_diag_gate_n{0};
-		// Step 3m: the presenter-queue drain added to the same gate,
-		// after the job wait (WaitForPendingJobBeforeSubmit): how long
+		// Step 3m: the presenter-queue drain in the pre-submit gate
+		// (WaitForPendingJobBeforeSubmit): how long
 		// the GS thread spent waiting for every queued present to be
 		// issued before its own present submit, and how often the
 		// 100 ms bound gave up with presents still queued (tmo). tmo
@@ -833,10 +827,12 @@ namespace GSLsfg
 				// bound the GS thread's acquires. The blocks line then
 				// lists every >50 ms event by start time (seconds from
 				// the diag epoch, millisecond precision) and duration,
-				// in start order. Step 3l appended the gate fields (the
-				// pre-submit job wait) and step 3m the pdrain fields
-				// (the presenter-queue drain after it, with tmo counting
-				// drains that hit their 100 ms bound).
+				// in start order. Step 3m appended the pdrain fields
+				// (the presenter-queue drain in the pre-submit gate,
+				// with tmo counting drains that hit their 100 ms
+				// bound); step 3n removed the step 3l gate fields with
+				// the job wait they timed, leaving pdrain as the gate's
+				// only measurement.
 				{
 					const u32 pres_int_n = s_diag_pres_int_n.exchange(0, std::memory_order_relaxed);
 					const u32 gs_acq_n = s_diag_gs_acq_n.exchange(0, std::memory_order_relaxed);
@@ -844,7 +840,7 @@ namespace GSLsfg
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
-								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
+								"pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -869,9 +865,6 @@ namespace GSLsfg
 						gs_acq_n ? static_cast<double>(gs_acq_ns) / static_cast<double>(gs_acq_n) / 1e6 : 0.0,
 						static_cast<double>(s_diag_gs_acq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
-						s_diag_gate_n.exchange(0, std::memory_order_relaxed),
-						static_cast<unsigned long long>(s_diag_gate_ns.exchange(0, std::memory_order_relaxed) / 1000000),
-						static_cast<double>(s_diag_gate_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						s_diag_pdrain_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_pdrain_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_pdrain_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -2005,15 +1998,38 @@ namespace GSLsfg
 	// have tested the hypothesis. No deadlock: the caller holds
 	// neither the submit mutex nor the acquire mutex, and the
 	// presenter mutex is released for the duration of the CV wait.
+	//
+	// Step 3m on device (Build #50) confirmed the hypothesis:
+	// with the drain in place the ~1 s blocks vanished entirely
+	// (gscall/wcall big=0, blocks n=0), production recovered to
+	// ~37-41 fps with presented ~= frames, and pdrain itself
+	// barely waited (tot 21-37 ms per window, max 0.4 ms,
+	// tmo=0). What remained as a real per-frame cost was the
+	// step 3l job wait in front of the drain: gate tot
+	// 2.5-3.2 s per window, ~6-8 ms per frame of the 25 ms
+	// frame period. This step therefore removes the job wait
+	// from this gate and keeps only the drain, letting the job
+	// overlap the GS submit. The depth-1 post gate in
+	// PresentWithGeneration still bounds outstanding jobs to
+	// one and still precedes every snapshot, so nothing piles
+	// up; the job may now enqueue its presents while the GS
+	// submit runs (present order is unchanged — generated
+	// frames then the real frame, through the same FIFO
+	// queue), and the capture-image overwrite the step 3f
+	// snapshots already accepted as bounded can happen again
+	// in the steady state. The one thing this gives up versus
+	// step 3m is the guarantee that the queue can only shrink
+	// during the drain: a still-running job can enqueue after
+	// the drain returns. If the blocks return (gscall or
+	// wcall big > 0), that guarantee was load-bearing after
+	// all and the job wait comes back; if they stay gone, the
+	// drain alone was the fix and the ~6-8 ms per frame is
+	// recovered. Deadlock: unchanged — the caller holds
+	// neither mutex, queued presents wait only on semaphores
+	// already-issued submits signal (the job enqueues only
+	// after its own submit), and the drain is bounded.
 	void WaitForPendingJobBeforeSubmit()
 	{
-		const u64 gate_start = DiagNowNs();
-		WaitForStepJobComplete();
-		const u64 gate_ns = DiagNowNs() - gate_start;
-		s_diag_gate_ns.fetch_add(gate_ns, std::memory_order_relaxed);
-		DiagUpdateMax(s_diag_gate_max_ns, gate_ns);
-		s_diag_gate_n.fetch_add(1, std::memory_order_relaxed);
-
 		const u64 pdrain_start = DiagNowNs();
 		bool drained;
 		{
@@ -2601,12 +2617,15 @@ namespace GSLsfg
 		// before that wait, so it cost the job's full length (step 3e
 		// measured it as the missing ~4-8.4ms of the 25ms frame).
 		// Step 3l: this gate alone never bounded drawable in-flight —
-		// it sits after the GS submit — so the backpressure wait now
-		// also runs immediately before that submit
-		// (WaitForPendingJobBeforeSubmit), and in the steady state
-		// this gate finds the job already waited for there. It stays
-		// as the guarantee for the snapshots below, on every path
-		// that reaches the post.
+		// it sits after the GS submit — so a second gate was added
+		// immediately before that submit
+		// (WaitForPendingJobBeforeSubmit). Step 3m showed the
+		// presenter-queue drain there is what breaks the drawable
+		// cycle, and step 3n removed the job wait from that gate,
+		// so this gate is once again where the job is waited for:
+		// it stays as the guarantee for the snapshots below, on
+		// every path that reaches the post, and it is what keeps
+		// the depth at exactly one job.
 		WaitForStepJobComplete();
 
 		// The declines that stay synchronous. A posted job's result is

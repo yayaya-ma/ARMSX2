@@ -151,6 +151,16 @@ namespace GSLsfg
 	/// returning: the submit then runs only once every queued
 	/// present has been issued, instead of competing with presents
 	/// still holding drawables the compositor has not released.
+	///
+	/// Step 3n: with the drain in place the blocks vanished
+	/// entirely on device (Build #50) and pdrain barely waited,
+	/// while the job wait in front of it cost ~6-8 ms per frame.
+	/// The job wait is therefore removed from this gate — only
+	/// the presenter-queue drain remains, and the job overlaps
+	/// the GS submit. The depth-1 post gate inside
+	/// PresentWithGeneration still bounds outstanding jobs to one
+	/// and still precedes every snapshot. If the ~1 s blocks
+	/// return, the job wait was load-bearing and comes back.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3k Fix1: wait until the presenter queue is empty and no

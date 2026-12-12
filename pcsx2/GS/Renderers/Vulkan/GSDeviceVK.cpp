@@ -2295,8 +2295,12 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// the last point before the GS thread touches a swap chain image again,
 	// before the submit mutex is taken — restores the backpressure with the
 	// whole of this frame's production as the job's runway. Present submits
-	// only, and only while frame generation is active; a no-op when no job
-	// is outstanding.
+	// only, and only while frame generation is active. Step 3m found the
+	// presenter-queue drain at this point is what actually breaks the
+	// drawable cycle (blocks gone entirely on device, Build #50), and step
+	// 3n removed the job wait from the gate, leaving only that drain: the
+	// job now overlaps this submit, bounded to one outstanding by the
+	// depth-1 post gate inside PresentWithGeneration.
 	if (present_swap_chain && GSLsfg::IsActive())
 		GSLsfg::WaitForPendingJobBeforeSubmit();
 
@@ -2312,10 +2316,11 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	{
 		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 		// submit is serialised against the frame-generation step worker's submit
-		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Since step 3l
-		// the present submit waits for the job first (above), so the two submits
-		// no longer overlap on the present path; the lock still covers the
-		// non-present submits, which can reach here while a job is running.
+		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Steps 3l-3m
+		// waited for the job before the present submit (above), so the two
+		// submits did not overlap on the present path; step 3n removed that
+		// job wait, so they overlap again and this lock is what serialises
+		// them, as it already did for the non-present submits.
 		std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
 		// Step 3k: stamp the lock/call boundary. The caller line's
 		// submit total has always summed the mutex wait and the
