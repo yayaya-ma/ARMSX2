@@ -711,6 +711,50 @@ namespace CocoaTools {
             return false;
         }
 
+        // LSFG step 3v experiment: presentsWithTransaction=YES on the game
+        // layer (set at view creation in ARMSX2GameView, re-asserted here
+        // right before the layer is handed to MoltenVK), plus a one-line
+        // log of the layer's actual properties so the drawable pool size
+        // and timeout behaviour are measured facts instead of defaults we
+        // assume. MoltenVK is a binary framework here, so whether it
+        // rewrites layer properties at swapchain creation cannot be read
+        // from source; the delayed re-check below logs the values again
+        // after the swapchain exists and re-asserts the flag if MoltenVK
+        // flipped it. If the log shows MoltenVK flipping it on every
+        // recreation, the follow-up is to re-assert from the swapchain
+        // creation path instead of this one-shot check.
+        {
+            CAMetalLayer* mtl = (__bridge CAMetalLayer*)layer;
+            mtl.presentsWithTransaction = YES;
+            Console.WriteLn("[LSFG step3v] layer pre-swapchain: maximumDrawableCount=%lu "
+                            "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
+                            "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f",
+                (unsigned long)mtl.maximumDrawableCount,
+                (int)mtl.allowsNextDrawableTimeout,
+                (int)mtl.presentsWithTransaction,
+                (int)mtl.framebufferOnly,
+                (unsigned long)mtl.pixelFormat,
+                mtl.drawableSize.width, mtl.drawableSize.height);
+            CAMetalLayer* retained = mtl;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    const BOOL flipped = !retained.presentsWithTransaction;
+                    if (flipped)
+                        retained.presentsWithTransaction = YES;
+                    Console.WriteLn("[LSFG step3v] layer post-swapchain: maximumDrawableCount=%lu "
+                                    "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
+                                    "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f "
+                                    "reasserted=%d",
+                        (unsigned long)retained.maximumDrawableCount,
+                        (int)retained.allowsNextDrawableTimeout,
+                        (int)retained.presentsWithTransaction,
+                        (int)retained.framebufferOnly,
+                        (unsigned long)retained.pixelFormat,
+                        retained.drawableSize.width, retained.drawableSize.height,
+                        (int)flipped);
+                });
+        }
+
         wi->surface_handle = layer;
         return true;
     }

@@ -21,8 +21,22 @@
 + (Class)layerClass { return [CAMetalLayer class]; }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
-    if (self)
+    if (self) {
+        // LSFG step 3v experiment: presentsWithTransaction=YES. With the
+        // default (NO), drawable presents go straight to the compositor and
+        // the measured release latency (~37.5 ms across a 3-drawable pool)
+        // caps LSFG at ~80 presents/s (25 ms production period) no matter
+        // how submission is restructured. Transaction-synchronized presents
+        // take a different compositor path and may release drawables on a
+        // different schedule. Risk: presents only take effect at the next
+        // CATransaction commit, so if commits are not driven regularly the
+        // display could stall or lag; the experiment is judged on device
+        // (frames/period and whether the picture moves at all) and reverted
+        // if it stalls. Re-asserted and logged in
+        // CocoaTools::CreateMetalLayer in case MoltenVK overwrites it.
+        ((CAMetalLayer*)self.layer).presentsWithTransaction = YES;
         [self armsx2ApplyNativeContentScale];
+    }
     return self;
 }
 - (void)didMoveToWindow {
