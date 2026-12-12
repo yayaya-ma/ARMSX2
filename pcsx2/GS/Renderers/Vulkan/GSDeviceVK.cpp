@@ -2283,6 +2283,23 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		submit_info.pSignalSemaphores = &m_spin_resources[m_current_frame].semaphore;
 	}
 
+	// Step 3l (LSFG): backpressure before the present submit. The depth-1 gate
+	// inside PresentWithGeneration bounds outstanding jobs to one, but it sits
+	// after this submit, so nothing bounded how many swap chain drawables were
+	// in flight when this submit materialised the next one: step 3k measured
+	// ~1 s nextDrawable timeouts inside the submit call (gscall/wcall), about
+	// once a second, once generation actually ran (step 3j), collapsing
+	// production to ~5 fps. Through step 3e the frame-start wait in
+	// UpdateFrameGeneration provided this backpressure and the blocks never
+	// dominated; step 3f removed it to give the job runway. Waiting here —
+	// the last point before the GS thread touches a swap chain image again,
+	// before the submit mutex is taken — restores the backpressure with the
+	// whole of this frame's production as the job's runway. Present submits
+	// only, and only while frame generation is active; a no-op when no job
+	// is outstanding.
+	if (present_swap_chain && GSLsfg::IsActive())
+		GSLsfg::WaitForPendingJobBeforeSubmit();
+
 	// The last point at which the CPU's writes into the stream rings can still be made visible
 	// to the GPU: nothing recorded into a command buffer executes until it is submitted, so every
 	// draw, copy and descriptor read of a ring in this submission reads memory that is cleaned
@@ -2295,9 +2312,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	{
 		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 		// submit is serialised against the frame-generation step worker's submit
-		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Since step 3f the
-		// GS thread no longer waits for the job first, so the lock now genuinely
-		// contends — that contention is the overlap working as intended.
+		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Since step 3l
+		// the present submit waits for the job first (above), so the two submits
+		// no longer overlap on the present path; the lock still covers the
+		// non-present submits, which can reach here while a job is running.
 		std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
 		// Step 3k: stamp the lock/call boundary. The caller line's
 		// submit total has always summed the mutex wait and the

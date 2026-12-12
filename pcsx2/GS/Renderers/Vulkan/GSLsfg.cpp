@@ -287,6 +287,7 @@ namespace GSLsfg
 	bool Initialize(VKSwapChain*, u32) { return false; }
 	void Shutdown() {}
 	void WaitForPendingJob() {}
+	void WaitForPendingJobBeforeSubmit() {}
 	void DrainPresenterForSwapChainTeardown() {}
 	bool IsActive() { return false; }
 	u32 GetMultiplier() { return 1; }
@@ -567,6 +568,12 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_gs_acq_max_ns{0};
 		std::atomic<u32> s_diag_gs_acq_n{0};
 		std::atomic<u64> s_diag_bacq_max_ns{0};   // GS thread: DoBeginPresent acquire, longest
+		// Step 3l: the pre-submit backpressure wait (WaitForPendingJobBeforeSubmit
+		// only — the post gate and teardown waits are not counted here, so
+		// gate tot/max read as what the restored backpressure costs per frame).
+		std::atomic<u64> s_diag_gate_ns{0};
+		std::atomic<u64> s_diag_gate_max_ns{0};
+		std::atomic<u32> s_diag_gate_n{0};
 
 		// One >50 ms event. kind: 0 gs-call, 1 gs-lock, 2 w-call,
 		// 3 w-lock, 4 present, 5 gs-acquire, 6 gen-acquire, 7 gs-fence,
@@ -822,7 +829,8 @@ namespace GSLsfg
 					const u64 gs_acq_ns = s_diag_gs_acq_ns.exchange(0, std::memory_order_relaxed);
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
-									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms.",
+									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
+								"gate n=%u tot=%llums max=%.1fms.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -846,7 +854,10 @@ namespace GSLsfg
 						gs_acq_n,
 						gs_acq_n ? static_cast<double>(gs_acq_ns) / static_cast<double>(gs_acq_n) / 1e6 : 0.0,
 						static_cast<double>(s_diag_gs_acq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
-						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
+						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_gate_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_gate_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_gate_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
 					std::array<DiagBlock, DIAG_BLOCKS_KEPT> blocks{};
 					size_t kept = 0;
 					u32 total = 0;
@@ -1928,6 +1939,27 @@ namespace GSLsfg
 		WaitForStepJobComplete();
 	}
 
+	// Step 3l: see GSLsfg.h. The wait itself is the same unbounded
+	// step wait as everywhere else — the job's own waits are bounded
+	// (slot fence, acquires, presenter backpressure against a thread
+	// that always drains), and the caller holds no lock the worker
+	// needs: GSDeviceVK calls this before taking the graphics-queue
+	// submit mutex, and the acquire mutex is not held here either, so
+	// no cycle exists. Only the timing accumulation is new: the
+	// blockdiag gate fields count this call site alone, so their
+	// total is the per-frame cost of the restored backpressure (the
+	// >50 ms gatewait block events still come from inside
+	// WaitForStepJobComplete, shared with the other gates).
+	void WaitForPendingJobBeforeSubmit()
+	{
+		const u64 gate_start = DiagNowNs();
+		WaitForStepJobComplete();
+		const u64 gate_ns = DiagNowNs() - gate_start;
+		s_diag_gate_ns.fetch_add(gate_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_gate_max_ns, gate_ns);
+		s_diag_gate_n.fetch_add(1, std::memory_order_relaxed);
+	}
+
 	// Step 3k Fix1: see GSLsfg.h. The job wait comes first because the
 	// worker is the only other thread that enqueues presents: draining
 	// the queue while a job could still enqueue into it would leave
@@ -2493,14 +2525,18 @@ namespace GSLsfg
 		// theirs here: once a job is posted, the worker owns the state
 		// until the next gate. (Steps 1-3b posted the same job and then
 		// waited for it; the wait is the only thing that moved.)
-		// Step 3f: this gate is now the only steady-state wait. Through
-		// step 3e, UpdateFrameGeneration also waited at the top of every
-		// DoBeginPresent — and because the post is the last act of a
-		// present, the job had almost no runway before that wait, so it
-		// cost the job's full length (step 3e measured it as the missing
-		// ~4-8.4ms of the 25ms frame). Here the job has had the whole of
-		// this frame — its recording and its ~15ms submit — to run in,
-		// so in the steady state the gate finds it already done.
+		// Step 3f: through step 3e, UpdateFrameGeneration also waited
+		// at the top of every DoBeginPresent — and because the post is
+		// the last act of a present, the job had almost no runway
+		// before that wait, so it cost the job's full length (step 3e
+		// measured it as the missing ~4-8.4ms of the 25ms frame).
+		// Step 3l: this gate alone never bounded drawable in-flight —
+		// it sits after the GS submit — so the backpressure wait now
+		// also runs immediately before that submit
+		// (WaitForPendingJobBeforeSubmit), and in the steady state
+		// this gate finds the job already waited for there. It stays
+		// as the guarantee for the snapshots below, on every path
+		// that reaches the post.
 		WaitForStepJobComplete();
 
 		// The declines that stay synchronous. A posted job's result is

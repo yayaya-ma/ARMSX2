@@ -129,6 +129,22 @@ namespace GSLsfg
 	/// LSFG).
 	void WaitForPendingJob();
 
+	/// Step 3l: the same wait, called by GSDeviceVK immediately before
+	/// the present submit — the last point before the GS thread touches
+	/// a swap chain image again. The depth-1 gate inside
+	/// PresentWithGeneration has bounded outstanding jobs to one since
+	/// step 3c, but it sits after this frame's GS submit, so it never
+	/// bounded how many drawables were in flight: step 3k measured the
+	/// resulting ~1 s nextDrawable timeouts inside the submit call
+	/// itself (gscall/wcall), about once a second, with production
+	/// collapsed to ~5 fps. Waiting here restores the backpressure the
+	/// frame-start wait provided through step 3e, at the latest point
+	/// that still precedes the drawable consumption, so the job has
+	/// had this frame's whole production (begin, recording, capture)
+	/// as runway. Timed into the blockdiag line's gate fields; a no-op
+	/// when nothing is outstanding (and in builds without LSFG).
+	void WaitForPendingJobBeforeSubmit();
+
 	/// Step 3k Fix1: wait until the presenter queue is empty and no
 	/// present is in flight, after first waiting for any outstanding
 	/// generation job (the only other thread that enqueues presents).
