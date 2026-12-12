@@ -129,6 +129,20 @@ namespace GSLsfg
 	/// LSFG).
 	void WaitForPendingJob();
 
+	/// Step 3k Fix1: wait until the presenter queue is empty and no
+	/// present is in flight, after first waiting for any outstanding
+	/// generation job (the only other thread that enqueues presents).
+	/// Every path that destroys or rebuilds the swap chain must call
+	/// this first: queued PresentJobs carry the raw VkSwapchainKHR and
+	/// image index, and WaitForGPUIdle does not wait for the presenter
+	/// thread, so without this the presenter can issue a present
+	/// against a destroyed swap chain — on MoltenVK that surfaces as
+	/// a crash inside presentCAMetalDrawable retaining a freed
+	/// drawable. The bounded DrainPresenter used on decline paths is
+	/// not a substitute: it gives up after 100 ms. A no-op when the
+	/// presenter never started (and in builds without LSFG).
+	void DrainPresenterForSwapChainTeardown();
+
 	/// True while a successful Initialize() is in effect.
 	bool IsActive();
 

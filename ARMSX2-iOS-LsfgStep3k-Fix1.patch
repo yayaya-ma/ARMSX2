@@ -1,0 +1,261 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index efeccaf..de41352 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -3568,6 +3568,10 @@ bool GSDeviceVK::UpdateWindow()
+ 	}
+ 
+ 	// make sure previous frames are presented
++	// Step 3k Fix1: WaitForGPUIdle does not wait for the LSFG presenter
++	// thread, whose queued jobs carry the old swap chain handle; drain
++	// it before the chain is recreated or destroyed below.
++	GSLsfg::DrainPresenterForSwapChainTeardown();
+ 	ExecuteCommandBuffer(false);
+ 	WaitForGPUIdle();
+ 
+@@ -3636,6 +3640,10 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
+ 	}
+ 
+ 	// make sure previous frames are presented
++	// Step 3k Fix1: drain the LSFG presenter queue first (see
++	// AcquireWindow); WaitForGPUIdle alone leaves queued presents
++	// pointing at the chain ResizeSwapChain is about to destroy.
++	GSLsfg::DrainPresenterForSwapChainTeardown();
+ 	WaitForGPUIdle();
+ 
+ 	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+@@ -3660,6 +3668,9 @@ DisplayRotation GSDeviceVK::GetSurfacePreRotation() const
+ 
+ void GSDeviceVK::DestroySurface()
+ {
++	// Step 3k Fix1: drain the LSFG presenter queue before the chain
++	// goes away (see AcquireWindow).
++	GSLsfg::DrainPresenterForSwapChainTeardown();
+ 	WaitForGPUIdle();
+ 	m_swap_chain.reset();
+ }
+@@ -3713,6 +3724,9 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
+ 	m_vsync_mode = mode;
+ 
+ 	// This swap chain should not be used by the current buffer, thus safe to destroy.
++	// Step 3k Fix1: the LSFG presenter queue may still hold presents
++	// against it, though; drain that first (see AcquireWindow).
++	GSLsfg::DrainPresenterForSwapChainTeardown();
+ 	WaitForGPUIdle();
+ 	if (!m_swap_chain->SetPresentMode(present_mode))
+ 	{
+@@ -3797,6 +3811,12 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
+ 
+ 	// The image acquired early at the end of the last present is released with the old chain, as
+ 	// on a resize.
++	// Step 3k Fix1: this rebuild runs at startup, right after the first
++	// presents have been handed to the LSFG presenter thread; those
++	// queued jobs carry the old chain handle, and destroying the chain
++	// under them crashes inside MoltenVK's presentCAMetalDrawable.
++	// Drain the presenter (and any outstanding job) first.
++	GSLsfg::DrainPresenterForSwapChainTeardown();
+ 	WaitForGPUIdle();
+ 	if (!m_swap_chain->RebuildSwapChain(present_mode))
+ 	{
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+index 747dc30..3258ff7 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.cpp
+@@ -287,6 +287,7 @@ namespace GSLsfg
+ 	bool Initialize(VKSwapChain*, u32) { return false; }
+ 	void Shutdown() {}
+ 	void WaitForPendingJob() {}
++	void DrainPresenterForSwapChainTeardown() {}
+ 	bool IsActive() { return false; }
+ 	u32 GetMultiplier() { return 1; }
+ 	bool PresentWithGeneration(VkQueue, VKSwapChain*, VkSemaphore, bool) { return false; }
+@@ -468,7 +469,7 @@ namespace GSLsfg
+ 		u32 s_diag_presented = 0;    // generated frames actually presented
+ 		u64 s_diag_slotwait_ns = 0;  // GS thread: waiting for this frame's slot fence
+ 		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
+-		u64 s_diag_enqwait_ns = 0;   // GS thread: presenter queue backpressure
++		std::atomic<u64> s_diag_enqwait_ns{0}; // GS + worker: presenter queue backpressure (EnqueuePresent runs on both)
+ 		std::atomic<u64> s_diag_pres_ns{0}; // presenter thread: inside vkQueuePresentKHR
+ 		u64 s_prev_acq_count = 0;    // VKSwapChain acquire stats at the previous window
+ 		double s_prev_acq_total_ms = 0.0;
+@@ -766,7 +767,7 @@ namespace GSLsfg
+ 				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
+ 					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
+ 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
+-					static_cast<unsigned long long>(s_diag_enqwait_ns / 1000000),
++					static_cast<unsigned long long>(s_diag_enqwait_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+ 					static_cast<unsigned long long>(s_diag_pres_ns.exchange(0, std::memory_order_relaxed) / 1000000));
+ 				const VKSwapChain::PresentStats ps = VKSwapChain::GetPresentStats();
+ 				const u64 acq_n = ps.acquire_count - s_prev_acq_count;
+@@ -874,7 +875,7 @@ namespace GSLsfg
+ 				}
+ 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
+ 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
+-				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
++				s_diag_slotwait_ns = s_diag_genloop_ns = 0;
+ 				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
+ 				s_diag_job_count = 0;
+ 				s_diag_pacer_calls = 0;
+@@ -1605,9 +1606,14 @@ namespace GSLsfg
+ 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+ 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
+ 			const u64 pres_start = DiagNowNs();
++			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
++			const u64 pres_ns = DiagNowNs() - pres_start;
+ 			// Step 3k: present-start intervals. If the GS submit blocks
+ 			// are drawable starvation, the presents feeding the pool
+ 			// should show it here first — bunched starts, then a gap.
++			// Step 3k Fix1: folded in after the present, with the rest of
++			// the diag, so nothing but the timestamp sits between dequeue
++			// and vkQueuePresentKHR; the interval values are unchanged.
+ 			if (s_diag_pres_last_start_ns != 0 && pres_start > s_diag_pres_last_start_ns)
+ 			{
+ 				const u64 int_ns = pres_start - s_diag_pres_last_start_ns;
+@@ -1617,8 +1623,6 @@ namespace GSLsfg
+ 				s_diag_pres_int_n.fetch_add(1, std::memory_order_relaxed);
+ 			}
+ 			s_diag_pres_last_start_ns = pres_start;
+-			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
+-			const u64 pres_ns = DiagNowNs() - pres_start;
+ 			s_diag_pres_ns.fetch_add(pres_ns, std::memory_order_relaxed);
+ 			DiagUpdateMax(s_diag_pres_max_ns, pres_ns);
+ 			s_diag_pres_n.fetch_add(1, std::memory_order_relaxed);
+@@ -1661,17 +1665,25 @@ namespace GSLsfg
+ 	// signalled again.
+ 	bool EnqueuePresent(const PresentJob& job)
+ 	{
+-		std::unique_lock lock(s_presenter_mutex);
+ 		const u64 enqwait_start = DiagNowNs();
+-		s_presenter_drained_cv.wait(lock, [] { return s_presenter_stop || s_presenter_queue.size() < 8; });
++		bool enqueued;
++		{
++			std::unique_lock lock(s_presenter_mutex);
++			s_presenter_drained_cv.wait(lock, [] { return s_presenter_stop || s_presenter_queue.size() < 8; });
++			enqueued = !s_presenter_stop;
++			if (enqueued)
++			{
++				s_presenter_queue.push_back(job);
++				s_presenter_cv.notify_one();
++			}
++		}
++		// Step 3k Fix1: the diag note (which takes the blocks mutex)
++		// runs after the presenter mutex is released, so no diag lock
++		// is ever nested inside a functional lock.
+ 		const u64 enqwait_ns = DiagNowNs() - enqwait_start;
+-		s_diag_enqwait_ns += enqwait_ns;
++		s_diag_enqwait_ns.fetch_add(enqwait_ns, std::memory_order_relaxed);
+ 		DiagNoteBlockEvent(12, enqwait_ns, enqwait_start + enqwait_ns);
+-		if (s_presenter_stop)
+-			return false;
+-		s_presenter_queue.push_back(job);
+-		s_presenter_cv.notify_one();
+-		return true;
++		return enqueued;
+ 	}
+ 
+ 	// Wait until every queued present has been issued. Used on the paths
+@@ -1916,6 +1928,29 @@ namespace GSLsfg
+ 		WaitForStepJobComplete();
+ 	}
+ 
++	// Step 3k Fix1: see GSLsfg.h. The job wait comes first because the
++	// worker is the only other thread that enqueues presents: draining
++	// the queue while a job could still enqueue into it would leave
++	// exactly the stale-swapchain present this exists to prevent. The
++	// drain itself is unbounded, unlike the decline paths'
++	// DrainPresenter: a present that is merely slow (drawable wait)
++	// must finish before its swap chain is destroyed, however long
++	// that takes, and the presenter always makes progress — its wait
++	// semaphores are signalled by submits that have already been
++	// issued once the job above has completed.
++	void DrainPresenterForSwapChainTeardown()
++	{
++		WaitForStepJobComplete();
++		const u64 drain_start = DiagNowNs();
++		{
++			std::unique_lock lock(s_presenter_mutex);
++			s_presenter_drained_cv.wait(lock,
++				[] { return s_presenter_queue.empty() && !s_presenter_busy; });
++		}
++		const u64 drain_ns = DiagNowNs() - drain_start;
++		DiagNoteBlockEvent(11, drain_ns, drain_start + drain_ns);
++	}
++
+ 	// Step 3a: the graphics-queue submit mutex, shared with GSDeviceVK (see GSLsfg.h).
+ 	std::mutex& GetGraphicsQueueSubmitMutex() { return s_graphics_queue_submit_mutex; }
+ 
+@@ -2353,6 +2388,10 @@ namespace GSLsfg
+ 		// GS thread submits the next frame while this runs, so the lock now contends —
+ 		// that contention is the overlap working as intended.
+ 		VkResult submit_res;
++		u64 w_lock_ns = 0;
++		u64 w_call_ns = 0;
++		u64 w_call_start = 0;
++		u64 w_call_end = 0;
+ 		{
+ 			// Step 3k: split lock wait from the call itself, mirroring
+ 			// DiagNoteGsSubmit on the GS thread. jobmax bounds their
+@@ -2361,21 +2400,25 @@ namespace GSLsfg
+ 			// whether its own call blocks the way the GS thread's does.
+ 			const u64 w_lock_start = DiagNowNs();
+ 			std::unique_lock lock(s_graphics_queue_submit_mutex);
+-			const u64 w_call_start = DiagNowNs();
++			w_call_start = DiagNowNs();
+ 			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence);
+-			const u64 w_call_end = DiagNowNs();
+-			const u64 w_lock_ns = w_call_start - w_lock_start;
+-			const u64 w_call_ns = w_call_end - w_call_start;
+-			s_diag_w_lock_ns.fetch_add(w_lock_ns, std::memory_order_relaxed);
+-			DiagUpdateMax(s_diag_w_lock_max_ns, w_lock_ns);
+-			s_diag_w_call_ns.fetch_add(w_call_ns, std::memory_order_relaxed);
+-			DiagUpdateMax(s_diag_w_call_max_ns, w_call_ns);
+-			s_diag_w_submit_n.fetch_add(1, std::memory_order_relaxed);
+-			if (w_call_ns > 50ull * 1000 * 1000)
+-				s_diag_w_call_big.fetch_add(1, std::memory_order_relaxed);
+-			DiagNoteBlockEvent(3, w_lock_ns, w_call_start);
+-			DiagNoteBlockEvent(2, w_call_ns, w_call_end);
++			w_call_end = DiagNowNs();
++			w_lock_ns = w_call_start - w_lock_start;
++			w_call_ns = w_call_end - w_call_start;
+ 		}
++		// Step 3k Fix1: diag folded in after the submit mutex is
++		// released (mirroring DiagNoteGsSubmit on the GS thread), so
++		// the blocks mutex is never nested inside the submit mutex and
++		// the GS thread's lock wait is not extended by bookkeeping.
++		s_diag_w_lock_ns.fetch_add(w_lock_ns, std::memory_order_relaxed);
++		DiagUpdateMax(s_diag_w_lock_max_ns, w_lock_ns);
++		s_diag_w_call_ns.fetch_add(w_call_ns, std::memory_order_relaxed);
++		DiagUpdateMax(s_diag_w_call_max_ns, w_call_ns);
++		s_diag_w_submit_n.fetch_add(1, std::memory_order_relaxed);
++		if (w_call_ns > 50ull * 1000 * 1000)
++			s_diag_w_call_big.fetch_add(1, std::memory_order_relaxed);
++		DiagNoteBlockEvent(3, w_lock_ns, w_call_start);
++		DiagNoteBlockEvent(2, w_call_ns, w_call_end);
+ 		if (submit_res != VK_SUCCESS)
+ 		{
+ 			DrainPresenter();
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+index ce2c83b..eb48dc7 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSLsfg.h
+@@ -129,6 +129,20 @@ namespace GSLsfg
+ 	/// LSFG).
+ 	void WaitForPendingJob();
+ 
++	/// Step 3k Fix1: wait until the presenter queue is empty and no
++	/// present is in flight, after first waiting for any outstanding
++	/// generation job (the only other thread that enqueues presents).
++	/// Every path that destroys or rebuilds the swap chain must call
++	/// this first: queued PresentJobs carry the raw VkSwapchainKHR and
++	/// image index, and WaitForGPUIdle does not wait for the presenter
++	/// thread, so without this the presenter can issue a present
++	/// against a destroyed swap chain — on MoltenVK that surfaces as
++	/// a crash inside presentCAMetalDrawable retaining a freed
++	/// drawable. The bounded DrainPresenter used on decline paths is
++	/// not a substitute: it gives up after 100 ms. A no-op when the
++	/// presenter never started (and in builds without LSFG).
++	void DrainPresenterForSwapChainTeardown();
++
+ 	/// True while a successful Initialize() is in effect.
+ 	bool IsActive();
+ 

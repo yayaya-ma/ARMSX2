@@ -3568,6 +3568,10 @@ bool GSDeviceVK::UpdateWindow()
 	}
 
 	// make sure previous frames are presented
+	// Step 3k Fix1: WaitForGPUIdle does not wait for the LSFG presenter
+	// thread, whose queued jobs carry the old swap chain handle; drain
+	// it before the chain is recreated or destroyed below.
+	GSLsfg::DrainPresenterForSwapChainTeardown();
 	ExecuteCommandBuffer(false);
 	WaitForGPUIdle();
 
@@ -3636,6 +3640,10 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 	}
 
 	// make sure previous frames are presented
+	// Step 3k Fix1: drain the LSFG presenter queue first (see
+	// AcquireWindow); WaitForGPUIdle alone leaves queued presents
+	// pointing at the chain ResizeSwapChain is about to destroy.
+	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
 
 	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
@@ -3660,6 +3668,9 @@ DisplayRotation GSDeviceVK::GetSurfacePreRotation() const
 
 void GSDeviceVK::DestroySurface()
 {
+	// Step 3k Fix1: drain the LSFG presenter queue before the chain
+	// goes away (see AcquireWindow).
+	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
 	m_swap_chain.reset();
 }
@@ -3713,6 +3724,9 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	m_vsync_mode = mode;
 
 	// This swap chain should not be used by the current buffer, thus safe to destroy.
+	// Step 3k Fix1: the LSFG presenter queue may still hold presents
+	// against it, though; drain that first (see AcquireWindow).
+	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
 	if (!m_swap_chain->SetPresentMode(present_mode))
 	{
@@ -3797,6 +3811,12 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 
 	// The image acquired early at the end of the last present is released with the old chain, as
 	// on a resize.
+	// Step 3k Fix1: this rebuild runs at startup, right after the first
+	// presents have been handed to the LSFG presenter thread; those
+	// queued jobs carry the old chain handle, and destroying the chain
+	// under them crashes inside MoltenVK's presentCAMetalDrawable.
+	// Drain the presenter (and any outstanding job) first.
+	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
 	if (!m_swap_chain->RebuildSwapChain(present_mode))
 	{
