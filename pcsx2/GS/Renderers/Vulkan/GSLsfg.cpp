@@ -574,6 +574,17 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_gate_ns{0};
 		std::atomic<u64> s_diag_gate_max_ns{0};
 		std::atomic<u32> s_diag_gate_n{0};
+		// Step 3m: the presenter-queue drain added to the same gate,
+		// after the job wait (WaitForPendingJobBeforeSubmit): how long
+		// the GS thread spent waiting for every queued present to be
+		// issued before its own present submit, and how often the
+		// 100 ms bound gave up with presents still queued (tmo). tmo
+		// must be 0 for the step's test to mean anything: only then
+		// did the submit really run with an empty presenter queue.
+		std::atomic<u64> s_diag_pdrain_ns{0};
+		std::atomic<u64> s_diag_pdrain_max_ns{0};
+		std::atomic<u32> s_diag_pdrain_n{0};
+		std::atomic<u32> s_diag_pdrain_tmo{0};
 
 		// One >50 ms event. kind: 0 gs-call, 1 gs-lock, 2 w-call,
 		// 3 w-lock, 4 present, 5 gs-acquire, 6 gen-acquire, 7 gs-fence,
@@ -822,7 +833,10 @@ namespace GSLsfg
 				// bound the GS thread's acquires. The blocks line then
 				// lists every >50 ms event by start time (seconds from
 				// the diag epoch, millisecond precision) and duration,
-				// in start order.
+				// in start order. Step 3l appended the gate fields (the
+				// pre-submit job wait) and step 3m the pdrain fields
+				// (the presenter-queue drain after it, with tmo counting
+				// drains that hit their 100 ms bound).
 				{
 					const u32 pres_int_n = s_diag_pres_int_n.exchange(0, std::memory_order_relaxed);
 					const u32 gs_acq_n = s_diag_gs_acq_n.exchange(0, std::memory_order_relaxed);
@@ -830,7 +844,7 @@ namespace GSLsfg
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
-								"gate n=%u tot=%llums max=%.1fms.",
+								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -857,7 +871,11 @@ namespace GSLsfg
 						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 						s_diag_gate_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gate_ns.exchange(0, std::memory_order_relaxed) / 1000000),
-						static_cast<double>(s_diag_gate_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
+						static_cast<double>(s_diag_gate_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_pdrain_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_pdrain_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_pdrain_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_pdrain_tmo.exchange(0, std::memory_order_relaxed));
 					std::array<DiagBlock, DIAG_BLOCKS_KEPT> blocks{};
 					size_t kept = 0;
 					u32 total = 0;
@@ -1950,6 +1968,43 @@ namespace GSLsfg
 	// total is the per-frame cost of the restored backpressure (the
 	// >50 ms gatewait block events still come from inside
 	// WaitForStepJobComplete, shared with the other gates).
+	//
+	// Step 3m: the job wait alone did not move the block. On device
+	// (Build #49) the gate barely waited at all (tot 32-329 ms per
+	// window, max ~17 ms — the job finishes during this frame's
+	// production) and the GS submit still blocked ~1 s about ten
+	// times per window, with the worker submit clean. So even with
+	// the job complete and at most one job outstanding, all three
+	// drawables can be held when the GS submit materialises its
+	// own: one on screen, the rest behind presents the presenter
+	// has issued (or still holds queued) whose drawables the
+	// compositor has not released yet, and the one this submit is
+	// about to consume. This step therefore also drains the
+	// presenter queue at the same point, so the submit runs only
+	// once every queued present has actually been issued through
+	// vkQueuePresentKHR. The drain comes after the job wait for
+	// the same reason as in DrainPresenterForSwapChainTeardown:
+	// the worker is the only other thread that enqueues presents,
+	// so once the job is complete the queue can only shrink (the
+	// GS thread, the remaining enqueuer, is the one waiting here).
+	//
+	// The drain is bounded at 100 ms, like the decline paths'
+	// DrainPresenter, rather than unbounded like the teardown
+	// drain. The presenter always makes progress — it holds the
+	// presenter mutex only to dequeue and to clear busy, presents
+	// outside the lock, and every queued present waits on a
+	// semaphore an already-issued submit signals (the completed
+	// job's done semaphores, or the previous frame's
+	// render-finished) — and the present call itself measures
+	// presmax ~0.1 ms with at most eight presents queued, so
+	// 100 ms is orders of magnitude of headroom. The bound exists
+	// so a wedged presenter degrades to step 3l behaviour (the
+	// submit may block as before, no worse) instead of hanging
+	// the GS thread outright; the pdrain tmo counter records
+	// every give-up, so a window with tmo > 0 is known not to
+	// have tested the hypothesis. No deadlock: the caller holds
+	// neither the submit mutex nor the acquire mutex, and the
+	// presenter mutex is released for the duration of the CV wait.
 	void WaitForPendingJobBeforeSubmit()
 	{
 		const u64 gate_start = DiagNowNs();
@@ -1958,6 +2013,21 @@ namespace GSLsfg
 		s_diag_gate_ns.fetch_add(gate_ns, std::memory_order_relaxed);
 		DiagUpdateMax(s_diag_gate_max_ns, gate_ns);
 		s_diag_gate_n.fetch_add(1, std::memory_order_relaxed);
+
+		const u64 pdrain_start = DiagNowNs();
+		bool drained;
+		{
+			std::unique_lock lock(s_presenter_mutex);
+			drained = s_presenter_drained_cv.wait_for(lock, std::chrono::milliseconds(100),
+				[] { return s_presenter_queue.empty() && !s_presenter_busy; });
+		}
+		const u64 pdrain_ns = DiagNowNs() - pdrain_start;
+		s_diag_pdrain_ns.fetch_add(pdrain_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_pdrain_max_ns, pdrain_ns);
+		s_diag_pdrain_n.fetch_add(1, std::memory_order_relaxed);
+		if (!drained)
+			s_diag_pdrain_tmo.fetch_add(1, std::memory_order_relaxed);
+		DiagNoteBlockEvent(11, pdrain_ns, pdrain_start + pdrain_ns);
 	}
 
 	// Step 3k Fix1: see GSLsfg.h. The job wait comes first because the

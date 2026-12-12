@@ -143,6 +143,14 @@ namespace GSLsfg
 	/// had this frame's whole production (begin, recording, capture)
 	/// as runway. Timed into the blockdiag line's gate fields; a no-op
 	/// when nothing is outstanding (and in builds without LSFG).
+	///
+	/// Step 3m: on device the job wait alone barely waited at all
+	/// and the submit still blocked ~1 s about ten times per window,
+	/// so this also drains the presenter queue (bounded at 100 ms,
+	/// give-ups counted in the blockdiag pdrain tmo field) before
+	/// returning: the submit then runs only once every queued
+	/// present has been issued, instead of competing with presents
+	/// still holding drawables the compositor has not released.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3k Fix1: wait until the presenter queue is empty and no
