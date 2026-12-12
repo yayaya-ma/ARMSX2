@@ -595,6 +595,15 @@ namespace GSLsfg
 		std::atomic<u64> s_diag_pdrain_max_ns{0};
 		std::atomic<u32> s_diag_pdrain_n{0};
 		std::atomic<u32> s_diag_pdrain_tmo{0};
+		// Step 3t: presenter pacing waits (PresenterLoop holding a
+		// present back to the 120 Hz grid): how often it slept and
+		// for how long, so the pacing cost can be read against the
+	// pdrain growth and the wsub vending wait it is meant to buy
+	// back. presint's minimum is the other half of the check: it
+	// should sit at the pacing interval instead of ~0.
+		std::atomic<u64> s_diag_pace_ns{0};
+		std::atomic<u64> s_diag_pace_max_ns{0};
+		std::atomic<u32> s_diag_pace_n{0};
 
 		// Step 3o: the 25 ms frame period, decomposed. Step 3m left
 		// production at ~37-41 fps with the period split between the GS
@@ -917,7 +926,8 @@ namespace GSLsfg
 					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
-								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u.",
+								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u "
+								"pace n=%u tot=%llums max=%.1fms.",
 						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
@@ -948,7 +958,10 @@ namespace GSLsfg
 						s_diag_pdrain_n.exchange(0, std::memory_order_relaxed),
 						static_cast<unsigned long long>(s_diag_pdrain_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 						static_cast<double>(s_diag_pdrain_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
-						s_diag_pdrain_tmo.exchange(0, std::memory_order_relaxed));
+						s_diag_pdrain_tmo.exchange(0, std::memory_order_relaxed),
+						s_diag_pace_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_pace_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_pace_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
 					std::array<DiagBlock, DIAG_BLOCKS_KEPT> blocks{};
 					size_t kept = 0;
 					u32 total = 0;
@@ -1736,12 +1749,55 @@ namespace GSLsfg
 	bool s_presenter_stop = false;
 	bool s_presenter_busy = false;
 	VkQueue s_presenter_queue_handle = VK_NULL_HANDLE;
+	// Step 3t: presenter pacing. Steps 3r/3s established that the
+	// 25 ms frame period is release-latency bound, not hold-time
+	// bound: the merged submit still pays three refresh-quantised
+	// vending waits, and late acquire (imghold ~0.06 ms) changed
+	// nothing. Pool 3 divided by a ~37.5 ms release latency caps
+	// presents at ~80/s. What has never been varied is WHEN the
+	// presents are issued: the job enqueues generated+real back to
+	// back and this loop issued both immediately (presint minimum
+	// ~0.00 ms), so both drawables enter the compositor queue in
+	// the same instant and their releases bunch up a full latency
+	// later, exactly when the next merged submit needs to vend.
+	// Pacing issue to a 120 Hz grid (minimum interval below)
+	// staggers the two presents by one refresh, so their releases
+	// stagger too and one drawable should come back a refresh
+	// earlier at vending time.
+	//
+	// The cost side is the gate's pdrain: it waits for this queue
+	// to empty, so holding the second present back can stretch
+	// pdrain by up to one interval, serially in the frame cycle.
+	// The bet is that the vending wait it buys back (one refresh,
+	// ~8.33 ms, inside the merged submit) is larger. The pdrain
+	// predicate is deliberately NOT relaxed to hide the cost:
+	// step 3m's drain-before-submit is a safety condition, and
+	// letting a paced present still be outstanding at acquire
+	// time reopens the presenter/acquire concurrency step 3n
+	// crashed on. If pacing fixes presint but the period does
+	// not move, that relaxation — with its own safety accounting
+	// — is the next candidate, not a silent part of this step.
+	//
+	// 8.0 ms rather than the exact 8.33 ms refresh: the frontend
+	// pins its display link to 120 Hz and no refresh interval is
+	// plumbed into this file, and a slightly-under interval keeps
+	// sleep overshoot from pushing issue past the next refresh
+	// boundary. The sleep is bounded by construction (at most one
+	// interval, since the last issue stamp is always in the past),
+	// and skipped once stopping, so shutdown drain-by-presenting
+	// is not paced. Teardown drains (100 ms bounded and the
+	// unbounded swap-chain one) can each absorb at most
+	// queue-depth intervals (~64 ms worst case) and always make
+	// progress.
+	constexpr u64 PRESENTER_PACE_INTERVAL_NS = 8'000'000;
+	u64 s_presenter_last_issue_ns = 0; // presenter thread only
 
 	void PresenterLoop()
 	{
 		for (;;)
 		{
 			PresentJob job;
+			bool stopping;
 			{
 				std::unique_lock lock(s_presenter_mutex);
 				s_presenter_cv.wait(lock, [] { return s_presenter_stop || !s_presenter_queue.empty(); });
@@ -1754,11 +1810,32 @@ namespace GSLsfg
 				job = s_presenter_queue.front();
 				s_presenter_queue.pop_front();
 				s_presenter_busy = true;
+				stopping = s_presenter_stop;
 				s_presenter_drained_cv.notify_all();
+			}
+			// Step 3t: hold this present to the pacing grid (see
+			// PRESENTER_PACE_INTERVAL_NS). Busy stays set across the
+			// sleep, so pdrain and the teardown drains see the
+			// present as outstanding until it is actually issued —
+			// their predicates and meaning are unchanged.
+			if (!stopping && s_presenter_last_issue_ns != 0)
+			{
+				const u64 earliest_ns = s_presenter_last_issue_ns + PRESENTER_PACE_INTERVAL_NS;
+				const u64 now_ns = DiagNowNs();
+				if (now_ns < earliest_ns)
+				{
+					std::this_thread::sleep_until(std::chrono::steady_clock::time_point(
+						std::chrono::nanoseconds(earliest_ns)));
+					const u64 pace_ns = DiagNowNs() - now_ns;
+					s_diag_pace_ns.fetch_add(pace_ns, std::memory_order_relaxed);
+					DiagUpdateMax(s_diag_pace_max_ns, pace_ns);
+					s_diag_pace_n.fetch_add(1, std::memory_order_relaxed);
+				}
 			}
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
 			const u64 pres_start = DiagNowNs();
+			s_presenter_last_issue_ns = pres_start;
 			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
 			const u64 pres_ns = DiagNowNs() - pres_start;
 			// Step 3k: present-start intervals. If the GS submit blocks
