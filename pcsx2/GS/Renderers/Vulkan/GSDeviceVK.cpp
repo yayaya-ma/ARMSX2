@@ -215,34 +215,24 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	bool enable_validation_layer)
 {
 #ifdef __APPLE__
-	// LSFG step 3q: on Apple platforms the Vulkan implementation is MoltenVK.
-	// Measured on device (step 3o): the frame period (~25ms) is almost
-	// entirely two vkQueueSubmit() calls quantized to multiples of the 120Hz
-	// refresh (8.3ms) -- the GS present submit (~16.5ms, two refreshes) and
-	// the LSFG worker submit (~8.1ms, one refresh) -- because synchronous
-	// queue submits (the MoltenVK default on iOS 12+/macOS 10.14+) encode
-	// the Metal command buffer, including swapchain drawable
-	// materialization which waits for vsync, on the calling thread.
-	// Step 3p tried turning synchronous submits off
-	// (MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0); on device that crashed with a
-	// GPU device error and a black screen, so synchronous submits are
-	// required and that change is reverted here.
-	// Instead, prefillMetalCommandBuffers=1 (deferred encoding) moves the
-	// Metal encode -- and with it the drawable materialization wait -- from
-	// vkQueueSubmit() to vkEndCommandBuffer(). In SubmitCommandBuffer() the
-	// command buffers are ended before the LSFG pre-submit gate waits for
-	// the previous generation job, so the GS encode wait now overlaps the
-	// worker job instead of serializing after it. Submission order,
-	// semaphores and the gate/pdrain serialization are unchanged.
-	// MoltenVK reads MVK_CONFIG_* environment variables once, lazily, on
-	// first use, so this must be set before any instance is created --
-	// adapter enumeration also comes through here. A value already present
-	// in the environment wins.
-	if (::setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 0) == 0)
-	{
-		Console.WriteLn("VK: MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=%s (MoltenVK deferred encoding)",
-			std::getenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS"));
-	}
+	// LSFG steps 3p/3q (history, no code): on Apple platforms the
+	// Vulkan implementation is MoltenVK, and the frame period with
+	// frame generation (~25 ms) is almost entirely two vkQueueSubmit
+	// calls quantised to multiples of the 120 Hz refresh (GS present
+	// submit ~16.5 ms, generation worker submit ~8.1 ms), because
+	// synchronous queue submits (the MoltenVK default) encode the
+	// Metal command buffer, including swapchain drawable
+	// materialisation which waits for vsync, on the calling thread.
+	// Step 3p turned synchronous submits off
+	// (MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0) and crashed with a GPU
+	// device error; step 3q enabled deferred encoding
+	// (MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1) to move the encode
+	// wait before the LSFG gate, and the worker's vkEndCommandBuffer
+	// then blocked ~1 s on drawable materialisation — the circular
+	// wait moved into the job and production collapsed to ~5 fps.
+	// Both are reverted: synchronous submits with encode at submit
+	// time are required, and step 3r attacks the period structurally
+	// instead (one merged submit per frame, see GSLsfg.h).
 #endif
 
 	ExtensionList enabled_extensions;
@@ -2351,6 +2341,24 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	// wait, then drain. The serialisation is load-bearing.
 	if (present_swap_chain && GSLsfg::IsActive())
 		GSLsfg::WaitForPendingJobBeforeSubmit();
+	else if (!present_swap_chain)
+	{
+		// Step 3r: a non-present submit must not overtake a deferred
+		// frame's merged submit on the queue (its work may read what
+		// that frame wrote). No-op unless a deferred job is running.
+		GSLsfg::WaitForDeferredJob();
+	}
+
+	// Step 3r: defer this present submission to the generation job,
+	// which submits these buffers in the same vkQueueSubmit as its
+	// own (see DeferredGsSubmit in GSLsfg.h) — one drawable vending
+	// wait per frame instead of two. The gate above has already run,
+	// so the serialisation steps 3l/3m established is unchanged; the
+	// decision is frame generation's (active, new content, geometry,
+	// images ready), and spin frames keep the ordinary submit
+	// because the spin semaphore's signal belongs to it.
+	const bool defer_submit = present_swap_chain && spin_cycles == 0 && !signal_spin &&
+		GSLsfg::ShouldDeferPresentSubmit(present_swap_chain, m_present_has_new_frame);
 
 	// The last point at which the CPU's writes into the stream rings can still be made visible
 	// to the GPU: nothing recorded into a command buffer executes until it is submitted, so every
@@ -2361,14 +2369,35 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 	const Common::Timer::Value t_submit_start = Common::Timer::GetCurrentValue();
 	Common::Timer::Value t_submit_locked = t_submit_start;
+	// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
+	// submit is serialised against the frame-generation step worker's submit
+	// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. The step
+	// 3l/3m pre-submit gate (above, restored by step 3o after step 3n
+	// crashed without its job wait) waits for the job before the present
+	// submit, so the two submits do not overlap on the present path; this
+	// lock serialises the non-present submits against the worker's.
+	if (defer_submit)
 	{
-		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
-		// submit is serialised against the frame-generation step worker's submit
-		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. The step
-		// 3l/3m pre-submit gate (above, restored by step 3o after step 3n
-		// crashed without its job wait) waits for the job before the present
-		// submit, so the two submits do not overlap on the present path; this
-		// lock serialises the non-present submits against the worker's.
+		// Step 3r: hand the ended buffers to frame generation; the
+		// worker's merged submit (or a decline path inside the job)
+		// submits them. FlushStreamRingWrites above has already made
+		// the CPU's ring writes visible, and nothing else about this
+		// frame's submission changes — same wait semaphore, same
+		// fence, signalled by that submit instead of this one. The
+		// gssub diag below reads ~0 for deferred frames; the merged
+		// call is the worker's wsub.
+		GSLsfg::DeferredGsSubmit deferred;
+		deferred.command_buffer_count = submit_info.commandBufferCount;
+		for (u32 i = 0; i < submit_info.commandBufferCount; i++)
+			deferred.command_buffers[i] = submit_info.pCommandBuffers[i];
+		deferred.image_available = present_swap_chain->GetImageAvailableSemaphore();
+		deferred.fence = resources.fence;
+		GSLsfg::NoteDeferredGsSubmit(deferred);
+		t_submit_locked = Common::Timer::GetCurrentValue();
+		res = VK_SUCCESS;
+	}
+	else
+	{
 		std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
 		// Step 3k: stamp the lock/call boundary. The caller line's
 		// submit total has always summed the mutex wait and the
@@ -2432,6 +2461,29 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 			// Step 3k: the same acquire, as total/max/count.
 			GSLsfg::DiagNoteGsAcquire(acq_ms);
 			return;
+		}
+
+		// Step 3r: frame generation declined a frame whose submission
+		// was deferred to it (the decision above makes this unreachable
+		// in the steady state, but the stash is the proof): take the
+		// submission back and submit it here, exactly as the ordinary
+		// path would have, before presenting below.
+		if (defer_submit)
+		{
+			GSLsfg::DeferredGsSubmit deferred;
+			if (GSLsfg::TakePendingDeferredGsSubmit(&deferred))
+			{
+				std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
+				res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
+				if (res != VK_SUCCESS)
+				{
+					LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
+					if (res == VK_ERROR_DEVICE_LOST)
+						ReportDeviceFault();
+					m_last_submit_failed = true;
+					return;
+				}
+			}
 		}
 
 		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,

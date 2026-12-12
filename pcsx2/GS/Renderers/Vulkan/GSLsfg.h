@@ -168,6 +168,68 @@ namespace GSLsfg
 	/// actually owns it.
 	void WaitForPendingJobBeforeSubmit();
 
+	/// Step 3r: the GS thread's present submission, handed to frame
+	/// generation instead of being submitted by the GS thread itself.
+	/// Steps 3n/3p/3q each tried to move or overlap the drawable wait
+	/// inside the two present-path submits and each brought back the
+	/// ~1 s circular wait or a crash; the serialisation (pre-submit
+	/// gate, synchronous submits, encode at submit time) is the local
+	/// optimum at a ~25 ms frame period made of three refresh-quantised
+	/// waits (GS submit ~16.5 ms, worker submit ~8.1 ms). Step 3r
+	/// therefore removes one of the two submits instead of moving its
+	/// wait: when ShouldDeferPresentSubmit() says yes, the GS thread
+	/// ends its command buffers, runs the same pre-submit gate, and
+	/// hands the buffers over with NoteDeferredGsSubmit(); the worker
+	/// then submits them in the SAME vkQueueSubmit as its own
+	/// generation buffer (GS buffers first), so one submit materialises
+	/// both swap chain drawables and the frame pays the vending wait
+	/// once, not twice. Present order, the gate/pdrain serialisation
+	/// and the depth-1 post gate are unchanged; the render-finished
+	/// semaphore is neither signalled nor waited on the merged path
+	/// (the worker buffer executes after the GS buffers in the same
+	/// batch, ordered by its existing ALL_COMMANDS barriers), and the
+	/// slot fence is signalled by a trailing empty submit, queue order
+	/// putting it after the merged work. Every decline inside the job
+	/// submits the GS buffers alone first, so a deferred frame is
+	/// submitted and presented exactly once on every path.
+	struct DeferredGsSubmit
+	{
+		VkCommandBuffer command_buffers[2] = {};
+		u32 command_buffer_count = 0; ///< 0 = nothing deferred
+		VkSemaphore image_available = VK_NULL_HANDLE;
+		VkFence fence = VK_NULL_HANDLE; ///< the GS frame resource's fence
+	};
+
+	/// Step 3r: whether this present's GS submission should be deferred
+	/// to the generation job (see DeferredGsSubmit). True only while
+	/// frame generation is active, the frame has new content, the swap
+	/// chain geometry still matches, and generation images exist — the
+	/// same conditions under which PresentWithGeneration() is
+	/// guaranteed to take the frame, decided before the submit because
+	/// the submit is what is being deferred. The caller additionally
+	/// excludes spin frames. A no-op false in builds without LSFG.
+	bool ShouldDeferPresentSubmit(VKSwapChain* swap_chain, bool frame_has_new_content);
+
+	/// Step 3r: stash the deferred GS submission for the
+	/// PresentWithGeneration() call that immediately follows on the
+	/// same thread. The wrapper consumes it when it posts (or runs
+	/// in line); if it declines the frame instead, the stash remains
+	/// for TakePendingDeferredGsSubmit().
+	void NoteDeferredGsSubmit(const DeferredGsSubmit& deferred);
+
+	/// Step 3r: take back a stashed deferred submission the wrapper
+	/// did not consume, so the GS thread can submit it itself on its
+	/// ordinary path. Returns false when nothing is stashed (the
+	/// normal case: the job owns the submission).
+	bool TakePendingDeferredGsSubmit(DeferredGsSubmit* out);
+
+	/// Step 3r: wait for the outstanding job only when it carries a
+	/// deferred GS submission. A non-present GS submit must not
+	/// overtake the merged submit on the queue — its work may read
+	/// what the deferred frame wrote — so GSDeviceVK calls this
+	/// before one. A no-op otherwise (and in builds without LSFG).
+	void WaitForDeferredJob();
+
 	/// Step 3k Fix1: wait until the presenter queue is empty and no
 	/// present is in flight, after first waiting for any outstanding
 	/// generation job (the only other thread that enqueues presents).

@@ -288,6 +288,10 @@ namespace GSLsfg
 	void Shutdown() {}
 	void WaitForPendingJob() {}
 	void WaitForPendingJobBeforeSubmit() {}
+	bool ShouldDeferPresentSubmit(VKSwapChain*, bool) { return false; }
+	void NoteDeferredGsSubmit(const DeferredGsSubmit&) {}
+	bool TakePendingDeferredGsSubmit(DeferredGsSubmit*) { return false; }
+	void WaitForDeferredJob() {}
 	void DrainPresenterForSwapChainTeardown() {}
 	bool IsActive() { return false; }
 	u32 GetMultiplier() { return 1; }
@@ -625,6 +629,11 @@ namespace GSLsfg
 		std::atomic<u32> s_diag_cyc_cb1_n{0};
 		std::atomic<u32> s_diag_cyc_cb2_n{0};
 		std::atomic<u32> s_diag_cyc_spinsig_n{0};
+		// Step 3r: merged submits (GS buffers riding the worker
+		// submit). def ~= frames says the deferral is the steady
+		// state; def << frames means most frames still pay two
+		// submits and the period reading is not the merged one.
+		std::atomic<u32> s_diag_cyc_deferred_n{0};
 		std::atomic<u64> s_diag_cyc_runway_ns{0};
 		std::atomic<u64> s_diag_cyc_runway_max_ns{0};
 		std::atomic<u32> s_diag_cyc_runway_n{0};
@@ -976,13 +985,14 @@ namespace GSLsfg
 					const u32 imghold_n = s_diag_cyc_imghold_n.exchange(0, std::memory_order_relaxed);
 					const u32 fence_n = s_diag_cyc_fence_n.exchange(0, std::memory_order_relaxed);
 					const u32 fage_n = s_diag_cyc_fage_n.exchange(0, std::memory_order_relaxed);
-					Console.WriteLn("LSFG cycle: cb1=%u cb2=%u spinsig=%u runway avg=%.2fms max=%.1fms n=%u "
+					Console.WriteLn("LSFG cycle: cb1=%u cb2=%u spinsig=%u def=%u runway avg=%.2fms max=%.1fms n=%u "
 									"imghold avg=%.2fms max=%.1fms n=%u fence avg=%.2fms max=%.1fms n=%u "
 									"fage avg=%.2fms max=%.1fms n=%u pickup avg=%.2fms max=%.1fms "
 									"jproc=%llums genfence=%llums/%.1fms jend=%llums jenq=%llums.",
 						s_diag_cyc_cb1_n.exchange(0, std::memory_order_relaxed),
 						s_diag_cyc_cb2_n.exchange(0, std::memory_order_relaxed),
 						s_diag_cyc_spinsig_n.exchange(0, std::memory_order_relaxed),
+						s_diag_cyc_deferred_n.exchange(0, std::memory_order_relaxed),
 						runway_n ? static_cast<double>(s_diag_cyc_runway_ns.exchange(0, std::memory_order_relaxed)) /
 									   static_cast<double>(runway_n) / 1e6
 								 : 0.0,
@@ -1901,6 +1911,15 @@ namespace GSLsfg
 	// when it takes the task, so the pair can never be mixed up.
 	u64 s_step_posted_ns = 0;
 
+	// Step 3r: the deferred GS submission (see DeferredGsSubmit in the
+	// header). The stash is written and consumed on the GS thread
+	// around one PresentWithGeneration call, so it needs no lock; the
+	// outstanding flag is what WaitForDeferredJob reads from the GS
+	// thread while the worker owns the job.
+	DeferredGsSubmit s_pending_deferred;
+	bool s_pending_deferred_valid = false;
+	std::atomic<bool> s_deferred_job_outstanding{false};
+
 	void StepWorkerLoop()
 	{
 		for (;;)
@@ -2003,6 +2022,46 @@ namespace GSLsfg
 		}
 		const u64 gate_ns = DiagNowNs() - gate_start;
 		DiagNoteBlockEvent(13, gate_ns, gate_start + gate_ns);
+	}
+
+	bool ShouldDeferPresentSubmit(VKSwapChain* swap_chain, bool frame_has_new_content)
+	{
+		// Step 3r: exactly the conditions under which the wrapper is
+		// guaranteed to take the frame (active, geometry match, images
+		// to generate into), plus new content — a no-content frame's
+		// job only declines, and deferring its submission would buy
+		// nothing. Decided on the GS thread after the pre-submit gate,
+		// so the previous job is complete and s_active / s_extent
+		// cannot move under the decision.
+		return s_active && s_frame_gen && swap_chain && frame_has_new_content && !s_gen_images.empty() &&
+			swap_chain->GetImageWidth() == s_extent.width && swap_chain->GetImageHeight() == s_extent.height;
+	}
+
+	void NoteDeferredGsSubmit(const DeferredGsSubmit& deferred)
+	{
+		s_pending_deferred = deferred;
+		s_pending_deferred_valid = deferred.command_buffer_count > 0;
+	}
+
+	bool TakePendingDeferredGsSubmit(DeferredGsSubmit* out)
+	{
+		if (!s_pending_deferred_valid)
+			return false;
+		if (out)
+			*out = s_pending_deferred;
+		s_pending_deferred_valid = false;
+		s_pending_deferred = {};
+		return true;
+	}
+
+	void WaitForDeferredJob()
+	{
+		// Step 3r: a non-present GS submit must not overtake the
+		// merged submit on the queue. Only deferred jobs carry GS
+		// work the GS thread has not submitted itself, so only they
+		// are waited for here; the ordinary job overlap is untouched.
+		if (s_deferred_job_outstanding.load(std::memory_order_acquire))
+			WaitForStepJobComplete();
 	}
 
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
@@ -2274,6 +2333,73 @@ namespace GSLsfg
 	// Step 3a: the graphics-queue submit mutex, shared with GSDeviceVK (see GSLsfg.h).
 	std::mutex& GetGraphicsQueueSubmitMutex() { return s_graphics_queue_submit_mutex; }
 
+	// Step 3r: submit a deferred GS submission on its own, exactly as
+	// the GS thread would have (wait image-available, signal
+	// render-finished, the frame resource's fence), for the job's
+	// decline paths: generation did not run, but the deferred frame
+	// still has to be submitted and presented exactly once, and the
+	// decline present below waits on render-finished. When the slot
+	// fence was already reset for this job, a trailing empty submit
+	// signals it, queue order putting it after the GS work; without
+	// that the slot would wait on an unsignalled fence forever. If the
+	// submission itself fails, an empty submit signals render-finished
+	// and the fence instead, so the decline present cannot hang on a
+	// semaphore nobody will signal (the frame's contents are lost for
+	// one frame, which is the device-error degradation either way).
+	void SubmitDeferredGsAlone(const DeferredGsSubmit& deferred, VkSemaphore render_finished, VkFence slot_fence)
+	{
+		if (deferred.command_buffer_count == 0)
+			return;
+		const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		VkSubmitInfo submit = {};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.waitSemaphoreCount = 1;
+		submit.pWaitSemaphores = &deferred.image_available;
+		submit.pWaitDstStageMask = &wait_stage;
+		submit.commandBufferCount = deferred.command_buffer_count;
+		submit.pCommandBuffers = deferred.command_buffers;
+		submit.signalSemaphoreCount = 1;
+		submit.pSignalSemaphores = &render_finished;
+		VkSubmitInfo empty = {};
+		empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		std::unique_lock lock(s_graphics_queue_submit_mutex);
+		VkQueue queue = GSDeviceVK::GetInstance()->GetGraphicsQueue();
+		if (vkQueueSubmit(queue, 1, &submit, deferred.fence) != VK_SUCCESS)
+		{
+			empty.signalSemaphoreCount = 1;
+			empty.pSignalSemaphores = &render_finished;
+			vkQueueSubmit(queue, 1, &empty, deferred.fence);
+			empty.signalSemaphoreCount = 0;
+			empty.pSignalSemaphores = nullptr;
+		}
+		if (slot_fence != VK_NULL_HANDLE)
+			vkQueueSubmit(queue, 1, &empty, slot_fence);
+	}
+
+	// Step 3r: the merged submit itself failed, so the GS buffers were
+	// never submitted and render-finished was never signalled. Signal
+	// it (and both fences) with empty submits so the decline present
+	// and every later fence wait proceed; resubmitting the buffers
+	// after a failed submit is not attempted.
+	void SignalDeferredDecline(const DeferredGsSubmit& deferred, VkSemaphore render_finished, VkFence slot_fence)
+	{
+		if (deferred.command_buffer_count == 0)
+			return;
+		VkSubmitInfo empty = {};
+		empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		empty.signalSemaphoreCount = 1;
+		empty.pSignalSemaphores = &render_finished;
+		std::unique_lock lock(s_graphics_queue_submit_mutex);
+		VkQueue queue = GSDeviceVK::GetInstance()->GetGraphicsQueue();
+		vkQueueSubmit(queue, 1, &empty, deferred.fence);
+		if (slot_fence != VK_NULL_HANDLE)
+		{
+			empty.signalSemaphoreCount = 0;
+			empty.pSignalSemaphores = nullptr;
+			vkQueueSubmit(queue, 1, &empty, slot_fence);
+		}
+	}
+
 	// Step 3b: present the real frame on a decline path, through the same
 	// mechanism the success path uses for its real frame (step 5 there): the
 	// presenter queue, falling back to a direct present when the presenter
@@ -2300,8 +2426,18 @@ namespace GSLsfg
 	bool PresentWithGenerationImpl(VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished,
 		bool frame_has_new_content, u32 real_index, VkImage real_image, u32 slot_index, bool overlay_ok,
 		size_t wanted, VkExtent2D guest_extent, bool captured, VkExtent2D capture_extent,
-		std::array<float, 4> draw_rect, bool draw_linear, bool posted)
+		std::array<float, 4> draw_rect, bool draw_linear, bool posted, const DeferredGsSubmit& deferred)
 	{
+		// Step 3r: every decline below presents the real frame itself;
+		// when the GS submission was deferred to this job, the GS
+		// buffers must be submitted first (alone, signalling
+		// render-finished for that present), or the frame would never
+		// be submitted at all. slot_fence is the slot's fence when it
+		// was already reset for this job, VK_NULL_HANDLE before that.
+		const auto decline_present = [&](VkFence slot_fence) {
+			SubmitDeferredGsAlone(deferred, render_finished, slot_fence);
+			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+		};
 		// The capture flag was consumed by the wrapper, on the GS thread
 		// at post time, and arrives as `captured` — consumed on every
 		// posted or inline call, generating or not, so a copy from a
@@ -2319,7 +2455,17 @@ namespace GSLsfg
 		// nothing here to present with; the caller's ordinary path owns the
 		// frame, including the acquire-cache reset this return precedes.
 		if (!s_active || !swap_chain || !s_frame_gen)
+		{
+			// Step 3r: a deferred frame cannot be handed back — the GS
+			// thread already skipped its submit — so submit and
+			// present it here like every other decline.
+			if (deferred.command_buffer_count > 0)
+			{
+				decline_present(VK_NULL_HANDLE);
+				return true;
+			}
 			return false;
+		}
 
 		// Step 3c: the swap chain's acquire cache is NOT cleared here any
 		// more. Step 2 moved the clear to this entry (from step 5 below);
@@ -2341,7 +2487,7 @@ namespace GSLsfg
 			s_diag_no_content++;
 			DrainPresenter();
 			NoteFramesDisplayed(1, 0);
-			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+			decline_present(VK_NULL_HANDLE);
 			return true;
 		}
 		s_diag_frames++;
@@ -2364,9 +2510,9 @@ namespace GSLsfg
 			s_diag_other++;
 			DrainPresenter();
 			NoteFramesDisplayed(1, 0);
-			if (posted)
+			if (posted || deferred.command_buffer_count > 0)
 			{
-				PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+				decline_present(VK_NULL_HANDLE);
 				return true;
 			}
 			return false;
@@ -2382,7 +2528,7 @@ namespace GSLsfg
 			s_diag_other++;
 			DrainPresenter();
 			NoteFramesDisplayed(1, 0);
-			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+			decline_present(VK_NULL_HANDLE);
 			return true;
 		}
 
@@ -2415,7 +2561,7 @@ namespace GSLsfg
 				s_diag_other++;
 				DrainPresenter();
 				NoteFramesDisplayed(1, 0);
-				PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+				decline_present(VK_NULL_HANDLE);
 				return true;
 			}
 		}
@@ -2446,7 +2592,7 @@ namespace GSLsfg
 		vkResetCommandBuffer(slot.cmd, 0);
 		if (vkBeginCommandBuffer(slot.cmd, &begin) != VK_SUCCESS)
 		{
-			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+			decline_present(slot.fence);
 			return true;
 		}
 		if (s_query_pool != VK_NULL_HANDLE)
@@ -2679,7 +2825,7 @@ namespace GSLsfg
 		if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS)
 		{
 			DrainPresenter();
-			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+			decline_present(slot.fence);
 			return true;
 		}
 		// Step 3o: genloop end to command-buffer end (the real-image
@@ -2689,7 +2835,7 @@ namespace GSLsfg
 		if (!EnsurePresenter(present_queue))
 		{
 			DrainPresenter();
-			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
+			decline_present(slot.fence);
 			return true;
 		}
 
@@ -2699,8 +2845,26 @@ namespace GSLsfg
 		VkSemaphore wait_sems[1 + VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		VkPipelineStageFlags wait_stages[1 + VideoCore::FrameGen::MAX_GENERATIONS] = {};
 		u32 wait_count = 0;
-		wait_sems[wait_count] = render_finished;
+		// Step 3r: on the merged path the wait is the swap chain's
+		// image-available semaphore (what the GS submit waited on) and
+		// render-finished is neither waited nor signalled — the slot
+		// buffer executes after the GS buffers in the same batch,
+		// ordered by its existing ALL_COMMANDS barriers (capture /
+		// real-image transitions), which synchronise in queue
+		// submission order across command buffers. On the ordinary
+		// path the wait is render-finished, as before.
+		const bool merged = deferred.command_buffer_count > 0;
+		wait_sems[wait_count] = merged ? deferred.image_available : render_finished;
 		wait_stages[wait_count++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+		VkCommandBuffer submit_cbs[3] = {};
+		u32 submit_cb_count = 0;
+		if (merged)
+		{
+			for (u32 i = 0; i < deferred.command_buffer_count; i++)
+				submit_cbs[submit_cb_count++] = deferred.command_buffers[i];
+		}
+		submit_cbs[submit_cb_count++] = slot.cmd;
 
 		const u32 signal_count = static_cast<u32>(acquired) + 1u;
 		VkSubmitInfo submit = {};
@@ -2708,8 +2872,8 @@ namespace GSLsfg
 		submit.waitSemaphoreCount = wait_count;
 		submit.pWaitSemaphores = wait_sems;
 		submit.pWaitDstStageMask = wait_stages;
-		submit.commandBufferCount = 1;
-		submit.pCommandBuffers = &slot.cmd;
+		submit.commandBufferCount = submit_cb_count;
+		submit.pCommandBuffers = submit_cbs;
 		submit.signalSemaphoreCount = signal_count;
 		submit.pSignalSemaphores = slot.done_sems.data();
 
@@ -2734,7 +2898,20 @@ namespace GSLsfg
 			const u64 w_lock_start = DiagNowNs();
 			std::unique_lock lock(s_graphics_queue_submit_mutex);
 			w_call_start = DiagNowNs();
-			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence);
+			// Step 3r: the merged submit carries the GS frame resource's
+			// fence; the slot fence follows on a trailing empty submit
+			// under the same lock, queue order putting its signal after
+			// the merged work. The empty submit touches no swap chain
+			// image, so it pays no drawable wait. w call covers both.
+			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit,
+				merged ? deferred.fence : slot.fence);
+			if (merged && submit_res == VK_SUCCESS)
+			{
+				VkSubmitInfo empty = {};
+				empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+				vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &empty, slot.fence);
+				s_diag_cyc_deferred_n.fetch_add(1, std::memory_order_relaxed);
+			}
 			w_call_end = DiagNowNs();
 			w_lock_ns = w_call_start - w_lock_start;
 			w_call_ns = w_call_end - w_call_start;
@@ -2755,6 +2932,10 @@ namespace GSLsfg
 		if (submit_res != VK_SUCCESS)
 		{
 			DrainPresenter();
+			// Step 3r: a failed merged submit never signalled
+			// render-finished; signal it (and both fences) empty so
+			// the decline present cannot hang. No-op when not merged.
+			SignalDeferredDecline(deferred, render_finished, slot.fence);
 			PresentRealFrameOnDecline(present_queue, swap_chain, render_finished, real_index);
 			return true;
 		}
@@ -2985,6 +3166,14 @@ namespace GSLsfg
 			NotePacerDiag(s_frame_gen->LastPacerDiag());
 		}
 
+		// Step 3r: consume the deferred GS submission stashed by
+		// SubmitCommandBuffer, if any. This is past every wrapper
+		// decline, so from here the job (or the inline run) owns the
+		// submission and presents the frame exactly once; a stash left
+		// by an earlier decline stays for the GS thread's fallback.
+		DeferredGsSubmit deferred;
+		TakePendingDeferredGsSubmit(&deferred);
+
 		if (!EnsureStepWorker())
 		{
 			// The worker could not start: run in line, synchronously, and
@@ -2992,7 +3181,7 @@ namespace GSLsfg
 			// answer here, including a false from its resize backstop.
 			return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
 				real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent,
-				draw_rect, draw_linear, false);
+				draw_rect, draw_linear, false, deferred);
 		}
 		{
 			std::lock_guard lock(s_step_mutex);
@@ -3002,12 +3191,16 @@ namespace GSLsfg
 			// gate consumes (post to gate entry = overlapped GS
 			// production). Same instant as the job's own post stamp.
 			s_diag_cyc_post_ns.store(s_step_posted_ns, std::memory_order_relaxed);
+		if (deferred.command_buffer_count > 0)
+			s_deferred_job_outstanding.store(true, std::memory_order_release);
 			s_step_task = [present_queue, swap_chain, render_finished, frame_has_new_content, real_index,
 				real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent, draw_rect,
-				draw_linear] {
-				return PresentWithGenerationImpl(present_queue, swap_chain, render_finished, frame_has_new_content,
-					real_index, real_image, slot_index, overlay_ok, wanted, guest_extent, captured, capture_extent,
-					draw_rect, draw_linear, true);
+				draw_linear, deferred] {
+				const bool result = PresentWithGenerationImpl(present_queue, swap_chain, render_finished,
+					frame_has_new_content, real_index, real_image, slot_index, overlay_ok, wanted, guest_extent,
+					captured, capture_extent, draw_rect, draw_linear, true, deferred);
+				s_deferred_job_outstanding.store(false, std::memory_order_release);
+				return result;
 			};
 		}
 		s_step_cv.notify_all();
