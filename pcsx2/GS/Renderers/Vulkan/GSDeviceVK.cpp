@@ -215,25 +215,33 @@ VkInstance GSDeviceVK::CreateVulkanInstance(const WindowInfo& wi, OptionalExtens
 	bool enable_validation_layer)
 {
 #ifdef __APPLE__
-	// LSFG step 3p: on Apple platforms the Vulkan implementation is MoltenVK,
-	// whose synchronousQueueSubmits defaults to on (iOS 12+/macOS 10.14+).
-	// That makes vkQueueSubmit()/vkQueuePresentKHR() encode the Metal command
-	// buffer -- including swapchain drawable materialization, which waits for
-	// vsync -- on the calling thread. Measured on device (step 3o): both the
-	// GS present submit (~16.5ms) and the LSFG worker submit (~8.1ms) are
-	// quantized to multiples of the 120Hz refresh (8.3ms), and that wait is
-	// the frame-period wall. Dispatching submission processing to MoltenVK's
-	// own queue thread moves the drawable wait off our threads.
-	// (presentWithCommandBuffer is not an alternative: it has been obsolete
-	// and ignored since MoltenVK 1.0.37.)
+	// LSFG step 3q: on Apple platforms the Vulkan implementation is MoltenVK.
+	// Measured on device (step 3o): the frame period (~25ms) is almost
+	// entirely two vkQueueSubmit() calls quantized to multiples of the 120Hz
+	// refresh (8.3ms) -- the GS present submit (~16.5ms, two refreshes) and
+	// the LSFG worker submit (~8.1ms, one refresh) -- because synchronous
+	// queue submits (the MoltenVK default on iOS 12+/macOS 10.14+) encode
+	// the Metal command buffer, including swapchain drawable
+	// materialization which waits for vsync, on the calling thread.
+	// Step 3p tried turning synchronous submits off
+	// (MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0); on device that crashed with a
+	// GPU device error and a black screen, so synchronous submits are
+	// required and that change is reverted here.
+	// Instead, prefillMetalCommandBuffers=1 (deferred encoding) moves the
+	// Metal encode -- and with it the drawable materialization wait -- from
+	// vkQueueSubmit() to vkEndCommandBuffer(). In SubmitCommandBuffer() the
+	// command buffers are ended before the LSFG pre-submit gate waits for
+	// the previous generation job, so the GS encode wait now overlaps the
+	// worker job instead of serializing after it. Submission order,
+	// semaphores and the gate/pdrain serialization are unchanged.
 	// MoltenVK reads MVK_CONFIG_* environment variables once, lazily, on
 	// first use, so this must be set before any instance is created --
 	// adapter enumeration also comes through here. A value already present
 	// in the environment wins.
-	if (::setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 0) == 0)
+	if (::setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "1", 0) == 0)
 	{
-		Console.WriteLn("VK: MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=%s (MoltenVK async queue submits)",
-			std::getenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS"));
+		Console.WriteLn("VK: MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=%s (MoltenVK deferred encoding)",
+			std::getenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS"));
 	}
 #endif
 
