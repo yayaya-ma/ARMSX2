@@ -293,6 +293,9 @@ namespace GSLsfg
 	void DiagNoteCallerTimes(double, double, double, double) {}
 	void DiagNoteBeginPresent(double, double, double) {}
 	void DiagNoteSubmitPresent(double, double) {}
+	void DiagNoteGsSubmit(double, double) {}
+	void DiagNoteGsAcquire(double) {}
+	void DiagNoteBlock(u32, double) {}
 	std::mutex& GetGraphicsQueueSubmitMutex()
 	{
 		static std::mutex mutex;
@@ -519,6 +522,72 @@ namespace GSLsfg
 		u32 s_diag_pacer_ceiling = 0;     // ceiling of the window's last call
 		u32 s_diag_pacer_limit = 0;       // limit in force at the window's last call
 
+		// Step 3k: where the ~1 s blocks live. Step 3j released the
+		// pacer lockout (zstab 258-325 -> 20, w1 back to ~40% of calls)
+		// and production collapsed instead: frames ~350 -> 50-60 per
+		// 10 s window, the caller submit total covering essentially the
+		// whole window, raw intervals averaging ~200 ms with a ~1027 ms
+		// max and zslow=10 — a ~1 s block inside the GS thread's submit
+		// about once per five frames. The audit found no 1 s timeout in
+		// our own waits (DrainPresenter 100 ms, slot fence 200 ms,
+		// generation acquire + fence 50+50 ms, GS acquire 2 s but
+		// measured ~0.02 ms, the gate / enqueue / fence waits all
+		// totalling ~0 in the same windows), and the worker's job max
+		// stayed ~15 ms, so the mutex holder cannot explain it either:
+		// the block is inside vkQueueSubmit itself, or in a wait the
+		// totals hide. This block of counters splits every candidate
+		// the older lines summed together — GS submit lock vs call,
+		// worker submit lock vs call, recording max, presenter present
+		// count and present-to-present interval, GS acquire max — and
+		// keeps the start time of every >50 ms event so the blocks line
+		// can show whether they sit on a 1 s grid, follow present
+		// bursts, or march with the frame count. Measurement only.
+		std::atomic<u64> s_diag_gs_lock_ns{0};    // GS thread: submit mutex wait, total
+		std::atomic<u64> s_diag_gs_lock_max_ns{0};
+		std::atomic<u64> s_diag_gs_call_ns{0};    // GS thread: inside vkQueueSubmit, total
+		std::atomic<u64> s_diag_gs_call_max_ns{0};
+		std::atomic<u32> s_diag_gs_submit_n{0};
+		std::atomic<u32> s_diag_gs_call_big{0};   // GS submits whose call alone exceeded 50 ms
+		std::atomic<u64> s_diag_w_lock_ns{0};     // worker: submit mutex wait, total
+		std::atomic<u64> s_diag_w_lock_max_ns{0};
+		std::atomic<u64> s_diag_w_call_ns{0};     // worker: inside vkQueueSubmit, total
+		std::atomic<u64> s_diag_w_call_max_ns{0};
+		std::atomic<u32> s_diag_w_submit_n{0};
+		std::atomic<u32> s_diag_w_call_big{0};
+		std::atomic<u64> s_diag_rec_max_ns{0};    // GS thread: longest recording interval
+		std::atomic<u64> s_diag_submitfn_max_ns{0};
+		std::atomic<u32> s_diag_pres_n{0};        // presenter: presents issued
+		std::atomic<u64> s_diag_pres_int_ns{0};   // presenter: present-start intervals, total
+		std::atomic<u64> s_diag_pres_int_min_ns{0};
+		std::atomic<u64> s_diag_pres_int_max_ns{0};
+		std::atomic<u32> s_diag_pres_int_n{0};
+		u64 s_diag_pres_last_start_ns = 0;        // presenter thread only
+		std::atomic<u64> s_diag_gs_acq_ns{0};     // GS thread: pre-acquire, total
+		std::atomic<u64> s_diag_gs_acq_max_ns{0};
+		std::atomic<u32> s_diag_gs_acq_n{0};
+		std::atomic<u64> s_diag_bacq_max_ns{0};   // GS thread: DoBeginPresent acquire, longest
+
+		// One >50 ms event. kind: 0 gs-call, 1 gs-lock, 2 w-call,
+		// 3 w-lock, 4 present, 5 gs-acquire, 6 gen-acquire, 7 gs-fence,
+		// 8 gs-spin, 9 slot-fence, 10 gen-acquire-fence, 11 drain,
+		// 12 enqueue-wait, 13 gate-wait. start_ns is on the DiagNowNs
+		// clock; the blocks line prints it relative to the diag epoch
+		// (first 3k activity) at millisecond precision, so the
+		// fractional part and the spacing between events are readable
+		// even though the epoch is not the log's own zero.
+		struct DiagBlock
+		{
+			u64 start_ns = 0;
+			u32 dur_us = 0;
+			u8 kind = 0;
+		};
+		constexpr size_t DIAG_BLOCKS_KEPT = 24;
+		std::mutex s_diag_blocks_mutex;
+		std::array<DiagBlock, DIAG_BLOCKS_KEPT> s_diag_blocks{};
+		size_t s_diag_blocks_kept = 0;
+		u32 s_diag_blocks_total = 0;
+		std::atomic<u64> s_diag_epoch_ns{0};
+
 		u64 DiagNowNs()
 		{
 			return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -531,6 +600,75 @@ namespace GSLsfg
 			u64 prev = slot.load(std::memory_order_relaxed);
 			while (prev < value && !slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
 			{
+			}
+		}
+
+		void DiagUpdateMin(std::atomic<u64>& slot, u64 value)
+		{
+			u64 prev = slot.load(std::memory_order_relaxed);
+			while ((prev == 0 || prev > value) &&
+				!slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
+			{
+			}
+		}
+
+		// Step 3k: the diag epoch — the first 3k note of the session.
+		// Block start times are printed relative to it; what matters is
+		// the fractional part (1 s grid alignment) and the spacing
+		// between events, both epoch-independent.
+		u64 DiagEpochNs(u64 now_ns)
+		{
+			u64 epoch = s_diag_epoch_ns.load(std::memory_order_relaxed);
+			if (epoch == 0)
+			{
+				u64 expected = 0;
+				if (s_diag_epoch_ns.compare_exchange_strong(expected, now_ns, std::memory_order_relaxed))
+					epoch = now_ns;
+				else
+					epoch = expected;
+			}
+			return epoch;
+		}
+
+		// Step 3k: keep one >50 ms event for the blocks line. Called
+		// from the GS thread, the worker and the presenter, so the list
+		// is mutex'd; the events are rare by construction. end_ns is
+		// when the wait finished, so the start is end minus duration.
+		void DiagNoteBlockEvent(u8 kind, u64 dur_ns, u64 end_ns)
+		{
+			if (dur_ns <= 50ull * 1000 * 1000)
+				return;
+			DiagEpochNs(end_ns);
+			std::lock_guard lock(s_diag_blocks_mutex);
+			s_diag_blocks_total++;
+			if (s_diag_blocks_kept < DIAG_BLOCKS_KEPT)
+			{
+				DiagBlock& b = s_diag_blocks[s_diag_blocks_kept++];
+				b.start_ns = end_ns > dur_ns ? end_ns - dur_ns : 0;
+				b.dur_us = static_cast<u32>(std::min<u64>(dur_ns / 1000, 0xffffffffull));
+				b.kind = kind;
+			}
+		}
+
+		const char* DiagBlockKindName(u8 kind)
+		{
+			switch (kind)
+			{
+				case 0: return "gscall";
+				case 1: return "gslock";
+				case 2: return "wcall";
+				case 3: return "wlock";
+				case 4: return "present";
+				case 5: return "gsacq";
+				case 6: return "genacq";
+				case 7: return "gsfence";
+				case 8: return "gsspin";
+				case 9: return "slotfence";
+				case 10: return "genacqfence";
+				case 11: return "drain";
+				case 12: return "enqwait";
+				case 13: return "gatewait";
+				default: return "?";
 			}
 		}
 
@@ -666,6 +804,74 @@ namespace GSLsfg
 					static_cast<unsigned long long>(s_diag_bacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_rec_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_submitfn_ns.exchange(0, std::memory_order_relaxed) / 1000000));
+				// Step 3k: the block hunt. gssub / wsub split each
+				// thread's submit into mutex wait (lock) and the
+				// vkQueueSubmit call itself, as total/max over n calls
+				// with big = calls over 50 ms; recmax / submitfnmax bound
+				// the recording interval and the whole present submit;
+				// presn / presint are the presenter's issued count and
+				// present-start interval distribution; gsacq / bacqmax
+				// bound the GS thread's acquires. The blocks line then
+				// lists every >50 ms event by start time (seconds from
+				// the diag epoch, millisecond precision) and duration,
+				// in start order.
+				{
+					const u32 pres_int_n = s_diag_pres_int_n.exchange(0, std::memory_order_relaxed);
+					const u32 gs_acq_n = s_diag_gs_acq_n.exchange(0, std::memory_order_relaxed);
+					const u64 gs_acq_ns = s_diag_gs_acq_ns.exchange(0, std::memory_order_relaxed);
+					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
+									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
+									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms.",
+						s_diag_gs_submit_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_gs_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_gs_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						static_cast<unsigned long long>(s_diag_gs_call_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_gs_call_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_gs_call_big.exchange(0, std::memory_order_relaxed),
+						s_diag_w_submit_n.exchange(0, std::memory_order_relaxed),
+						static_cast<unsigned long long>(s_diag_w_lock_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_w_lock_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						static_cast<unsigned long long>(s_diag_w_call_ns.exchange(0, std::memory_order_relaxed) / 1000000),
+						static_cast<double>(s_diag_w_call_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_w_call_big.exchange(0, std::memory_order_relaxed),
+						static_cast<double>(s_diag_rec_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						static_cast<double>(s_diag_submitfn_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						s_diag_pres_n.exchange(0, std::memory_order_relaxed),
+						static_cast<double>(s_diag_pres_int_min_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						pres_int_n ? static_cast<double>(s_diag_pres_int_ns.exchange(0, std::memory_order_relaxed)) /
+										 static_cast<double>(pres_int_n) / 1e6
+								   : 0.0,
+						static_cast<double>(s_diag_pres_int_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						gs_acq_n,
+						gs_acq_n ? static_cast<double>(gs_acq_ns) / static_cast<double>(gs_acq_n) / 1e6 : 0.0,
+						static_cast<double>(s_diag_gs_acq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+						static_cast<double>(s_diag_bacq_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
+					std::array<DiagBlock, DIAG_BLOCKS_KEPT> blocks{};
+					size_t kept = 0;
+					u32 total = 0;
+					{
+						std::lock_guard lock(s_diag_blocks_mutex);
+						blocks = s_diag_blocks;
+						kept = s_diag_blocks_kept;
+						total = s_diag_blocks_total;
+						s_diag_blocks_kept = 0;
+						s_diag_blocks_total = 0;
+					}
+					std::sort(blocks.begin(), blocks.begin() + static_cast<std::ptrdiff_t>(kept),
+						[](const DiagBlock& a, const DiagBlock& b) { return a.start_ns < b.start_ns; });
+					const u64 epoch = DiagEpochNs(DiagNowNs());
+					std::string line = fmt::format("LSFG blocks: n={} shown={}", total, kept);
+					for (size_t i = 0; i < kept; i++)
+					{
+						line += fmt::format(" {}@{:.3f}+{:.1f}ms", DiagBlockKindName(blocks[i].kind),
+							blocks[i].start_ns > epoch
+								? static_cast<double>(blocks[i].start_ns - epoch) / 1e9
+								: 0.0,
+							static_cast<double>(blocks[i].dur_us) / 1000.0);
+					}
+					line += ".";
+					Console.WriteLn("%s", line.c_str());
+				}
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
 				s_diag_slotwait_ns = s_diag_genloop_ns = s_diag_enqwait_ns = 0;
@@ -1399,10 +1605,24 @@ namespace GSLsfg
 			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 				&job.wait_sem, 1, &job.swapchain, &job.image_index, nullptr};
 			const u64 pres_start = DiagNowNs();
+			// Step 3k: present-start intervals. If the GS submit blocks
+			// are drawable starvation, the presents feeding the pool
+			// should show it here first — bunched starts, then a gap.
+			if (s_diag_pres_last_start_ns != 0 && pres_start > s_diag_pres_last_start_ns)
+			{
+				const u64 int_ns = pres_start - s_diag_pres_last_start_ns;
+				s_diag_pres_int_ns.fetch_add(int_ns, std::memory_order_relaxed);
+				DiagUpdateMin(s_diag_pres_int_min_ns, int_ns);
+				DiagUpdateMax(s_diag_pres_int_max_ns, int_ns);
+				s_diag_pres_int_n.fetch_add(1, std::memory_order_relaxed);
+			}
+			s_diag_pres_last_start_ns = pres_start;
 			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
 			const u64 pres_ns = DiagNowNs() - pres_start;
 			s_diag_pres_ns.fetch_add(pres_ns, std::memory_order_relaxed);
 			DiagUpdateMax(s_diag_pres_max_ns, pres_ns);
+			s_diag_pres_n.fetch_add(1, std::memory_order_relaxed);
+			DiagNoteBlockEvent(4, pres_ns, pres_start + pres_ns);
 			{
 				std::lock_guard lock(s_presenter_mutex);
 				s_presenter_busy = false;
@@ -1444,7 +1664,9 @@ namespace GSLsfg
 		std::unique_lock lock(s_presenter_mutex);
 		const u64 enqwait_start = DiagNowNs();
 		s_presenter_drained_cv.wait(lock, [] { return s_presenter_stop || s_presenter_queue.size() < 8; });
-		s_diag_enqwait_ns += DiagNowNs() - enqwait_start;
+		const u64 enqwait_ns = DiagNowNs() - enqwait_start;
+		s_diag_enqwait_ns += enqwait_ns;
+		DiagNoteBlockEvent(12, enqwait_ns, enqwait_start + enqwait_ns);
 		if (s_presenter_stop)
 			return false;
 		s_presenter_queue.push_back(job);
@@ -1461,9 +1683,17 @@ namespace GSLsfg
 	// changes hands.
 	void DrainPresenter()
 	{
-		std::unique_lock lock(s_presenter_mutex);
-		s_presenter_drained_cv.wait_for(lock, std::chrono::milliseconds(100),
-			[] { return s_presenter_queue.empty() && !s_presenter_busy; });
+		// Step 3k: timed for the blocks line. The 100 ms bound means a
+		// drain can never be the ~1 s block by itself, but a window of
+		// back-to-back drains would show up here as repeated events.
+		const u64 drain_start = DiagNowNs();
+		{
+			std::unique_lock lock(s_presenter_mutex);
+			s_presenter_drained_cv.wait_for(lock, std::chrono::milliseconds(100),
+				[] { return s_presenter_queue.empty() && !s_presenter_busy; });
+		}
+		const u64 drain_ns = DiagNowNs() - drain_start;
+		DiagNoteBlockEvent(11, drain_ns, drain_start + drain_ns);
 	}
 
 	// Presents everything still queued (the loop keeps working while stopping
@@ -1595,8 +1825,17 @@ namespace GSLsfg
 	// CaptureGameFrame.)
 	void WaitForStepJobComplete()
 	{
-		std::unique_lock lock(s_step_mutex);
-		s_step_cv.wait(lock, [] { return s_step_done; });
+		// Step 3k: timed for the blocks line. pwg totals already bound
+		// this wait in the steady state, but a >50 ms gate wait listed
+		// by start time is what separates "the job was slow" from
+		// "the GS thread was slow before it ever posted".
+		const u64 gate_start = DiagNowNs();
+		{
+			std::unique_lock lock(s_step_mutex);
+			s_step_cv.wait(lock, [] { return s_step_done; });
+		}
+		const u64 gate_ns = DiagNowNs() - gate_start;
+		DiagNoteBlockEvent(13, gate_ns, gate_start + gate_ns);
 	}
 
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
@@ -1605,6 +1844,9 @@ namespace GSLsfg
 		s_diag_pwg_ns.fetch_add(static_cast<u64>(pwg_ms * 1e6), std::memory_order_relaxed);
 		s_diag_cacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
 		s_diag_fence_ns.fetch_add(static_cast<u64>(fence_ms * 1e6), std::memory_order_relaxed);
+		// Step 3k: a fence wait is one of the unbounded waits the audit
+		// could not clear from totals alone; list it if it ever blocks.
+		DiagNoteBlockEvent(7, static_cast<u64>(fence_ms * 1e6), DiagNowNs());
 	}
 
 	void DiagNoteBeginPresent(double total_ms, double update_fg_ms, double acquire_ms)
@@ -1612,12 +1854,52 @@ namespace GSLsfg
 		s_diag_begin_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
 		s_diag_ufg_ns.fetch_add(static_cast<u64>(update_fg_ms * 1e6), std::memory_order_relaxed);
 		s_diag_bacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_bacq_max_ns, static_cast<u64>(acquire_ms * 1e6));
 	}
 
 	void DiagNoteSubmitPresent(double record_ms, double total_ms)
 	{
 		s_diag_rec_ns.fetch_add(static_cast<u64>(record_ms * 1e6), std::memory_order_relaxed);
 		s_diag_submitfn_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
+		// Step 3k: maxima beside the totals, so the recording interval
+		// can be cleared (or indicted) per call, not just per window.
+		DiagUpdateMax(s_diag_rec_max_ns, static_cast<u64>(record_ms * 1e6));
+		DiagUpdateMax(s_diag_submitfn_max_ns, static_cast<u64>(total_ms * 1e6));
+	}
+
+	// Step 3k: see GSLsfg.h. The split is the point: lock is time spent
+	// waiting for the worker's submit to finish, call is time inside
+	// vkQueueSubmit itself, where MoltenVK encodes the command buffer
+	// and materialises the swap chain drawable.
+	void DiagNoteGsSubmit(double lock_ms, double call_ms)
+	{
+		const u64 lock_ns = static_cast<u64>(lock_ms * 1e6);
+		const u64 call_ns = static_cast<u64>(call_ms * 1e6);
+		const u64 now_ns = DiagNowNs();
+		DiagEpochNs(now_ns);
+		s_diag_gs_lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_gs_lock_max_ns, lock_ns);
+		s_diag_gs_call_ns.fetch_add(call_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_gs_call_max_ns, call_ns);
+		s_diag_gs_submit_n.fetch_add(1, std::memory_order_relaxed);
+		if (call_ns > 50ull * 1000 * 1000)
+			s_diag_gs_call_big.fetch_add(1, std::memory_order_relaxed);
+		DiagNoteBlockEvent(1, lock_ns, now_ns > call_ns ? now_ns - call_ns : now_ns);
+		DiagNoteBlockEvent(0, call_ns, now_ns);
+	}
+
+	void DiagNoteGsAcquire(double acquire_ms)
+	{
+		const u64 acq_ns = static_cast<u64>(acquire_ms * 1e6);
+		s_diag_gs_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
+		DiagUpdateMax(s_diag_gs_acq_max_ns, acq_ns);
+		s_diag_gs_acq_n.fetch_add(1, std::memory_order_relaxed);
+		DiagNoteBlockEvent(5, acq_ns, DiagNowNs());
+	}
+
+	void DiagNoteBlock(u32 kind, double ms)
+	{
+		DiagNoteBlockEvent(static_cast<u8>(kind), static_cast<u64>(ms * 1e6), DiagNowNs());
 	}
 
 	void WaitForPendingJob()
@@ -1770,7 +2052,9 @@ namespace GSLsfg
 			static constexpr u64 kSlotTimeoutNs = 200ull * 1000 * 1000;
 			const u64 slotwait_start = DiagNowNs();
 			const VkResult slot_wait = vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs);
-			s_diag_slotwait_ns += DiagNowNs() - slotwait_start;
+			const u64 slotwait_ns = DiagNowNs() - slotwait_start;
+			s_diag_slotwait_ns += slotwait_ns;
+			DiagNoteBlockEvent(9, slotwait_ns, slotwait_start + slotwait_ns);
 			if (slot_wait != VK_SUCCESS)
 			{
 				s_diag_other++;
@@ -1924,6 +2208,7 @@ namespace GSLsfg
 			s_diag_gacq_ns += gacq_ns;
 			if (gacq_ns > s_diag_gacq_max_ns)
 				s_diag_gacq_max_ns = gacq_ns;
+			DiagNoteBlockEvent(6, gacq_ns, gacq_start + gacq_ns);
 			if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR)
 			{
 				if (acquired == 0)
@@ -1935,8 +2220,14 @@ namespace GSLsfg
 
 			// Block until the image is genuinely ours before recording anything that touches it.
 			// This is what the semaphore wait in the submit used to do.
-			if (vkWaitForFences(s_vk_device, 1, &slot.acquire_fences[i], VK_TRUE,
-					kGeneratedAcquireTimeoutNs) != VK_SUCCESS)
+			// Step 3k: timed separately for the blocks line; until now it
+			// hid inside the genloop total.
+			const u64 genfence_start = DiagNowNs();
+			const VkResult genfence_wait = vkWaitForFences(s_vk_device, 1, &slot.acquire_fences[i], VK_TRUE,
+				kGeneratedAcquireTimeoutNs);
+			const u64 genfence_ns = DiagNowNs() - genfence_start;
+			DiagNoteBlockEvent(10, genfence_ns, genfence_start + genfence_ns);
+			if (genfence_wait != VK_SUCCESS)
 				break;
 			vkResetFences(s_vk_device, 1, &slot.acquire_fences[i]);
 
@@ -2063,8 +2354,27 @@ namespace GSLsfg
 		// that contention is the overlap working as intended.
 		VkResult submit_res;
 		{
-			std::lock_guard lock(s_graphics_queue_submit_mutex);
+			// Step 3k: split lock wait from the call itself, mirroring
+			// DiagNoteGsSubmit on the GS thread. jobmax bounds their
+			// sum already; the split says whether the worker ever holds
+			// the mutex long enough to be the GS thread's block, and
+			// whether its own call blocks the way the GS thread's does.
+			const u64 w_lock_start = DiagNowNs();
+			std::unique_lock lock(s_graphics_queue_submit_mutex);
+			const u64 w_call_start = DiagNowNs();
 			submit_res = vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &submit, slot.fence);
+			const u64 w_call_end = DiagNowNs();
+			const u64 w_lock_ns = w_call_start - w_lock_start;
+			const u64 w_call_ns = w_call_end - w_call_start;
+			s_diag_w_lock_ns.fetch_add(w_lock_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_w_lock_max_ns, w_lock_ns);
+			s_diag_w_call_ns.fetch_add(w_call_ns, std::memory_order_relaxed);
+			DiagUpdateMax(s_diag_w_call_max_ns, w_call_ns);
+			s_diag_w_submit_n.fetch_add(1, std::memory_order_relaxed);
+			if (w_call_ns > 50ull * 1000 * 1000)
+				s_diag_w_call_big.fetch_add(1, std::memory_order_relaxed);
+			DiagNoteBlockEvent(3, w_lock_ns, w_call_start);
+			DiagNoteBlockEvent(2, w_call_ns, w_call_end);
 		}
 		if (submit_res != VK_SUCCESS)
 		{

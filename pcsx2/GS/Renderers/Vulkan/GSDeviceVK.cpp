@@ -2291,17 +2291,29 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	FlushStreamRingWrites();
 
 	const Common::Timer::Value t_submit_start = Common::Timer::GetCurrentValue();
+	Common::Timer::Value t_submit_locked = t_submit_start;
 	{
 		// Step 3a (LSFG): vkQueueSubmit on a queue needs external synchronisation, so this
 		// submit is serialised against the frame-generation step worker's submit
 		// (GSLsfg::PresentWithGenerationImpl) with the shared mutex. Since step 3f the
 		// GS thread no longer waits for the job first, so the lock now genuinely
 		// contends — that contention is the overlap working as intended.
-		std::lock_guard lock(GSLsfg::GetGraphicsQueueSubmitMutex());
+		std::unique_lock lock(GSLsfg::GetGraphicsQueueSubmitMutex());
+		// Step 3k: stamp the lock/call boundary. The caller line's
+		// submit total has always summed the mutex wait and the
+		// vkQueueSubmit call; step 3j's ~1 s blocks live in that sum,
+		// and this stamp is what separates them.
+		t_submit_locked = Common::Timer::GetCurrentValue();
 		res = vkQueueSubmit(m_graphics_queue, 1, &submit_info, resources.fence);
 	}
-	const double submit_ms =
-		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_submit_start);
+	const Common::Timer::Value t_submit_end = Common::Timer::GetCurrentValue();
+	const double submit_ms = Common::Timer::ConvertValueToMilliseconds(t_submit_end - t_submit_start);
+	if (diag_present && GSLsfg::IsActive())
+	{
+		GSLsfg::DiagNoteGsSubmit(
+			Common::Timer::ConvertValueToMilliseconds(t_submit_locked - t_submit_start),
+			Common::Timer::ConvertValueToMilliseconds(t_submit_end - t_submit_locked));
+	}
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
@@ -2337,6 +2349,8 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 			const double acq_ms =
 				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_acq_start);
 			GSLsfg::DiagNoteCallerTimes(submit_ms, pwg_ms, acq_ms, 0.0);
+			// Step 3k: the same acquire, as total/max/count.
+			GSLsfg::DiagNoteGsAcquire(acq_ms);
 			return;
 		}
 
@@ -3056,7 +3070,14 @@ void GSDeviceVK::WaitForSpinCompletion(u32 index)
 	if (!resources.in_progress)
 		return;
 
+	// Step 3k: timed for the LSFG blocks line. This unbounded fence
+	// wait sits inside SubmitCommandBuffer before the submit, so the
+	// submitfn-minus-submit difference already bounds it — the event
+	// listing is what would catch it if that ever stopped being true.
+	const Common::Timer::Value t_spin_start = Common::Timer::GetCurrentValue();
 	const VkResult res = vkWaitForFences(m_device, 1, &resources.fence, VK_TRUE, UINT64_MAX);
+	GSLsfg::DiagNoteBlock(8,
+		Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_spin_start));
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");

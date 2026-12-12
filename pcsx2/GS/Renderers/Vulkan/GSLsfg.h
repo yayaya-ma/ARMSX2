@@ -196,6 +196,27 @@ namespace GSLsfg
 	/// (milliseconds per call). Reported by the "LSFG path:" diag line.
 	void DiagNoteSubmitPresent(double record_ms, double total_ms);
 
+	/// Step 3k: the GS thread's present submit, split into the part the
+	/// older caller line could not separate — waiting for the graphics
+	/// queue submit mutex versus inside vkQueueSubmit itself
+	/// (milliseconds per call). Step 3j's collapse put ~1 s blocks
+	/// somewhere inside that sum about once per five frames; this says
+	/// which side of the lock they are on. Reported by the
+	/// "LSFG blockdiag:" diag line, with >50 ms events also listed by
+	/// start time on the "LSFG blocks:" line.
+	void DiagNoteGsSubmit(double lock_ms, double call_ms);
+
+	/// Step 3k: the GS thread's pre-acquire of the next swap chain image
+	/// (milliseconds per call), as total / max / count. The caller line
+	/// already totals it; the max is what a block hunt needs.
+	void DiagNoteGsAcquire(double acquire_ms);
+
+	/// Step 3k: record one >50 ms block event from a wait the diag lines
+	/// only total (kind: 7 = GS command-buffer fence wait, 8 = GS spin
+	/// fence wait). Shorter waits are ignored inside, so callers can
+	/// report unconditionally.
+	void DiagNoteBlock(u32 kind, double ms);
+
 	/// Mutex serialising vkQueueSubmit on the graphics queue between the GS thread
 	/// (GSDeviceVK::SubmitCommandBuffer) and the frame-generation step worker
 	/// (PresentWithGenerationImpl). Vulkan requires external synchronisation for queue
