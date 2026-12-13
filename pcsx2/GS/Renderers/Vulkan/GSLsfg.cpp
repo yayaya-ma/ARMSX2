@@ -1797,16 +1797,16 @@ namespace GSLsfg
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
 		// Step 3z: the display toggle runs exactly while the split is
-		// adopted — at x2 only, for now. N-layer slice 2 routes x3/x4
-		// generated presents through their own chains but keeps those
-		// layers hidden (the toggle's slot phase is still the
-		// two-slot form; slice 3 generalises it), so above x2 the
-		// screen shows the real frames only while the production
-		// cycle proves the split. Single-chain fallback leaves every
+		// adopted. N-layer slice 3 generalises its slot phase to the
+		// multiplier, so x3/x4 generated layers alternate on screen
+		// too; the count tells the frontend how many layers to cycle
+		// (multiplier - 1). Single-chain fallback leaves every
 		// generated layer hidden exactly as before the split. The
 		// idempotent return above keeps the previous state, which is
-		// the same adoption state.
-		SetGenDisplayToggle(s_gen_swap_chain_count > 0 && multiplier == 2,
+		// the same adoption state; a multiplier switch re-enters here
+		// through Shutdown (toggle off, all hidden) and re-enables
+		// with the new count.
+		SetGenDisplayToggle(s_gen_swap_chain_count > 0,
 			static_cast<unsigned>(s_gen_swap_chain_count));
 		Console.WriteLn("LSFG: frame generation active (%ux, %ux%u).", multiplier, extent.width, extent.height);
 		// Step 3w: which destination the generated frames take is the
@@ -1817,7 +1817,7 @@ namespace GSLsfg
 			Console.WriteLn("[LSFG nlayer] generated frames present through %zu generated chain(s) "
 							"(images=%u extra=%u each, display toggle %s).",
 				s_gen_swap_chain_count, s_gen_swap_chains[0]->GetImageCount(),
-				s_gen_swap_chains[0]->GetExtraAcquirableImages(), multiplier == 2 ? "on" : "off (hidden)");
+				s_gen_swap_chains[0]->GetExtraAcquirableImages(), "on");
 		}
 		else if (offered_gen_chain)
 		{

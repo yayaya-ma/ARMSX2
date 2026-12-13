@@ -35,7 +35,10 @@
 // the panel rate. Production reached 60 fps / 120 presents per second
 // with the layer hidden (step 3y, Build #64); the toggle is purely a
 // display-side phase decision and never feeds back into production, so
-// its worst failure is a visual repeat or skip, not a stall.
+// its worst failure is a visual repeat or skip, not a stall. N-layer
+// slice 3 generalises the toggle to multiplier slots over up to three
+// generated views (x3/x4), still exclusive-hidden, still read-only
+// against production.
 @interface ARMSX2GenView : UIView
 @end
 
@@ -50,12 +53,13 @@
 // block on, or be blocked by, the production threads, and a torn or
 // one-refresh-stale read costs at most a visual repeat/skip.
 namespace {
-// N-layer slice 1: the toggle state is sized for the maximum
-// generated-layer count (multiplier cap 4, so 3 generated layers),
-// but only layer 0 is ever enabled or noted so far — the tick below
-// still runs the step 3z two-slot phase decision against layer 0,
-// so x2 display behaviour is unchanged. The count is recorded for
-// the later slice that generalises the phase decision to N slots.
+// N-layer slice 3: the toggle state is sized for the maximum
+// generated-layer count (multiplier cap 4, so 3 generated layers).
+// The presenter notes each generated present's issue time under its
+// layer index; the tick phases against index 0, the head of the
+// back-to-back present group issued once per produced frame, and
+// the enabled count (multiplier - 1) says how many layers the
+// N-slot phase decision alternates.
 constexpr unsigned kMaxGenLayers = 3;
 std::atomic<bool> s_gen_toggle_enabled{false};
 std::atomic<unsigned> s_gen_toggle_layer_count{0};
@@ -77,17 +81,24 @@ void NoteGenFramePresented(unsigned index) {
 }
 } // namespace CocoaTools
 
-@interface ARMSX2GameView ()
+@interface ARMSX2GameView () {
+    // N-layer slice 3 toggle state (main thread only): visible-tick
+    // count per generated layer, the smoothed production-period
+    // estimate the slot phase divides by the multiplier (0 until
+    // measured), and the last present-group head time seen, from
+    // which successive production periods are measured.
+    NSUInteger _armsx2GenToggleVisibleTicks[kMaxGenLayers];
+    double _armsx2GenPeriodEstimate;
+    double _armsx2GenLastGroupTime;
+}
 @property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
-// N-layer slice 1: generated views by layer index, created on
-// demand up to the highest index requested. Only index 0 exists
-// until a later slice requests more (x3/x4).
+// Generated views by layer index, created on demand up to the
+// highest index requested (index 0 at x2, up to 2 at x4).
 @property (nonatomic, strong) NSMutableArray<ARMSX2GenView *> *armsx2GenViews;
 // Step 3z toggle counters (main thread only), logged and reset every
 // ~1200 enabled ticks so the session log shows the toggle actually
 // alternating at refresh cadence without flooding it.
 @property (nonatomic) NSUInteger armsx2GenToggleTicks;
-@property (nonatomic) NSUInteger armsx2GenToggleVisibleTicks;
 @property (nonatomic) NSUInteger armsx2GenToggleChanges;
 @property (nonatomic) NSUInteger armsx2GenToggleStaleTicks;
 @end
@@ -185,44 +196,74 @@ void NoteGenFramePresented(unsigned index) {
     }
 }
 - (void)armsx2FrameRateLinkTick:(CADisplayLink *)link {
-    // LSFG step 3z (slice c): alternate the generated layer on screen.
-    // The link is pinned to 120 Hz, so each tick decides visibility for
-    // the frame displayed at link.targetTimestamp. Generated and real
-    // presents are issued back to back once per produced frame (no
-    // pacing since step 3y — its 125/s issue cap was the period
-    // floor), so the phase reference is the last generated present's
-    // issue time: the generated frame owns the first refresh slot after
-    // its present, the real frame the next, and production at 60 fps
-    // makes the pattern repeat every two refreshes. No pacing is
-    // reintroduced: the toggle only reads timestamps, it never holds a
-    // present back, so the issue rate — and with it production — is
-    // exactly what step 3y measured. Phase drift or a late drawable
-    // shows up as one repeated or skipped generated frame, nothing
-    // worse; the gate never waits on this.
-    // N-layer slice 1: only layer 0 exists and only its toggle runs
-    // (step 3z logic unchanged). Later slices generalise this tick
-    // to pick the visible layer by slot; until then layers above 0
-    // are never created, let alone shown.
-    ARMSX2GenView *gen = self.armsx2GenViews.firstObject;
-    if (!gen)
+    // LSFG step 3z (slice c), generalised to N slots by N-layer
+    // slice 3: alternate the generated layers on screen. The link is
+    // pinned to 120 Hz, so each tick decides visibility for the frame
+    // displayed at link.targetTimestamp. Generated and real presents
+    // are issued back to back once per produced frame (no pacing
+    // since step 3y — its 125/s issue cap was the period floor), so
+    // the phase reference is the present group's head issue time
+    // (generated layer 0, noted by the presenter under its index).
+    // One production period divides into multiplier slots: generated
+    // layers 0..count-1 own the first slots in display order, the
+    // real frame underneath owns the last, exposed by hiding every
+    // generated layer. The period is measured from successive group
+    // heads (smoothed), not assumed to sit on the refresh grid, so
+    // 60 fps x4 picks every other generated frame at the panel rate
+    // and 30 fps x4 lands one slot per refresh; until measured it
+    // defaults to multiplier refresh intervals, which at x2 is
+    // exactly the step 3z two-slot decision. No pacing is
+    // reintroduced: the toggle only reads timestamps, it never holds
+    // a present back, so the issue rate — and with it production —
+    // is exactly what step 3y measured. Phase drift or a late
+    // drawable shows up as one repeated or skipped generated frame,
+    // nothing worse; the gate never waits on this.
+    if (self.armsx2GenViews.count == 0)
         return;
-    BOOL visible = NO;
+    NSInteger showIndex = -1; // -1: real frame only
+    unsigned layerCount = 0;
     if (s_gen_toggle_enabled.load(std::memory_order_relaxed)) {
-        const double gen_time = s_last_gen_present_time[0].load(std::memory_order_relaxed);
+        layerCount = s_gen_toggle_layer_count.load(std::memory_order_relaxed);
+        if (layerCount > kMaxGenLayers)
+            layerCount = kMaxGenLayers;
         double interval = link.targetTimestamp - link.timestamp;
         if (!(interval > 0.0) || interval > 0.05)
             interval = 1.0 / 120.0;
-        const double age = link.targetTimestamp - gen_time;
+        const double groupTime = s_last_gen_present_time[0].load(std::memory_order_relaxed);
+        if (groupTime > 0.0 && groupTime != _armsx2GenLastGroupTime) {
+            if (_armsx2GenLastGroupTime > 0.0) {
+                const double delta = groupTime - _armsx2GenLastGroupTime;
+                // Plausible production periods only: a pause, resize
+                // or multiplier switch reads as one huge delta and
+                // must not poison the estimate.
+                if (delta >= 0.004 && delta <= 0.1) {
+                    _armsx2GenPeriodEstimate = _armsx2GenPeriodEstimate > 0.0
+                        ? 0.8 * _armsx2GenPeriodEstimate + 0.2 * delta
+                        : delta;
+                }
+            }
+            _armsx2GenLastGroupTime = groupTime;
+        }
+        const unsigned slots = layerCount + 1;
+        double period = _armsx2GenPeriodEstimate;
+        if (!(period > 0.0))
+            period = slots * interval;
+        const double age = link.targetTimestamp - groupTime;
         self.armsx2GenToggleTicks++;
-        if (gen_time > 0.0 && age >= 0.0 && age <= 3.5 * interval) {
-            // Within the current pair of slots (the 3.5-interval bound
-            // also covers a tick that runs just before the next
-            // generated present is noted: age then reads one pair
-            // older and the phase is unchanged). First slot of the
-            // pair shows the generated frame, second the real one.
-            visible = std::fmod(age, 2.0 * interval) < interval;
-            if (visible)
-                self.armsx2GenToggleVisibleTicks++;
+        if (layerCount > 0 && groupTime > 0.0 && age >= 0.0 &&
+            age <= period + 1.5 * interval) {
+            // Within the current production period (the extra
+            // 1.5-interval bound also covers a tick that runs just
+            // before the next present group is noted: age then reads
+            // one period older and the phase is unchanged; at x2 the
+            // bound is step 3z's 3.5 intervals).
+            unsigned slot = static_cast<unsigned>(std::fmod(age, period) / (period / slots));
+            if (slot >= slots)
+                slot = slots - 1;
+            if (slot < layerCount) {
+                showIndex = static_cast<NSInteger>(slot);
+                _armsx2GenToggleVisibleTicks[slot]++;
+            }
         } else {
             // No generated present recently: generation declined,
             // paused, resizing or tearing down. Stay hidden so the
@@ -230,23 +271,52 @@ void NoteGenFramePresented(unsigned index) {
             self.armsx2GenToggleStaleTicks++;
         }
         if (self.armsx2GenToggleTicks >= 1200) {
-            Console.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu visible=%lu changes=%lu stale=%lu",
+            // Diagnostic only; slice 4 trims the LSFG logging.
+            Console.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu multiplier=%u "
+                            "visible=%lu/%lu/%lu changes=%lu stale=%lu",
                             (unsigned long)self.armsx2GenToggleTicks,
-                            (unsigned long)self.armsx2GenToggleVisibleTicks,
+                            layerCount + 1,
+                            (unsigned long)_armsx2GenToggleVisibleTicks[0],
+                            (unsigned long)_armsx2GenToggleVisibleTicks[1],
+                            (unsigned long)_armsx2GenToggleVisibleTicks[2],
                             (unsigned long)self.armsx2GenToggleChanges,
                             (unsigned long)self.armsx2GenToggleStaleTicks);
             self.armsx2GenToggleTicks = 0;
-            self.armsx2GenToggleVisibleTicks = 0;
+            _armsx2GenToggleVisibleTicks[0] = 0;
+            _armsx2GenToggleVisibleTicks[1] = 0;
+            _armsx2GenToggleVisibleTicks[2] = 0;
             self.armsx2GenToggleChanges = 0;
             self.armsx2GenToggleStaleTicks = 0;
         }
+    } else {
+        // Disabled (fallback, shutdown, multiplier switch in flight):
+        // forget the measured period so re-enabling starts from the
+        // refresh-grid assumption, and fall through to hide every
+        // generated layer — including any above a shrunken count.
+        _armsx2GenPeriodEstimate = 0.0;
+        _armsx2GenLastGroupTime = 0.0;
     }
-    if (gen.hidden == visible) {
+    // Exclusive visibility: at most one generated layer shows, the
+    // rest stay hidden regardless of z-order. One transaction, and
+    // only when something actually flips.
+    BOOL needsChange = NO;
+    for (NSUInteger i = 0; i < self.armsx2GenViews.count; i++) {
+        if (self.armsx2GenViews[i].hidden != (static_cast<NSInteger>(i) != showIndex)) {
+            needsChange = YES;
+            break;
+        }
+    }
+    if (needsChange) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        gen.hidden = !visible;
+        for (NSUInteger i = 0; i < self.armsx2GenViews.count; i++) {
+            const BOOL wantHidden = static_cast<NSInteger>(i) != showIndex;
+            if (self.armsx2GenViews[i].hidden != wantHidden) {
+                self.armsx2GenViews[i].hidden = wantHidden;
+                self.armsx2GenToggleChanges++;
+            }
+        }
         [CATransaction commit];
-        self.armsx2GenToggleChanges++;
     }
 }
 - (CGFloat)armsx2NativeContentScale {

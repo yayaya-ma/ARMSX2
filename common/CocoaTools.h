@@ -39,12 +39,11 @@ namespace CocoaTools
 	/// frontend's display-link tick can phase the hidden toggle to the
 	/// refresh grid. Both are no-ops where there is no generated-frame
 	/// view (macOS). Callable from any thread; neither blocks.
-	/// N-layer slice 1: gen_layer_count is how many generated layers
+	/// N-layer slice 3: gen_layer_count is how many generated layers
 	/// the toggle alternates (multiplier - 1 when the split is in
-	/// effect); NoteGenFramePresented carries the layer index a
-	/// generated present was issued to. Only count 1 / index 0 occur
-	/// so far (x2); the toggle's phase logic generalises in a later
-	/// slice.
+	/// effect, 1..3); NoteGenFramePresented carries the layer index
+	/// a generated present was issued to, and the tick phases its
+	/// N-slot decision against the index-0 present of each group.
 	void SetGenLayerDisplayToggleEnabled(bool enabled, unsigned gen_layer_count = 1);
 	void NoteGenFramePresented(unsigned index = 0);
 	std::optional<float> GetViewRefreshRate(const WindowInfo& wi);
