@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #import <UIKit/UIKit.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 
+#include "common/CocoaTools.h"
+#include "common/Console.h"
 #include "pcsx2/Host.h"
 #include "pcsx2/GS/GS.h"
 #include "pcsx2/ImGui/ImGuiManager.h"
@@ -22,8 +28,14 @@
 // and it never takes touches itself. Through slice b it stays hidden:
 // the slice only measures whether the production period shrinks when the
 // generated presents leave the real frame's pool, so the screen shows
-// real frames only. The hidden toggle that alternates the two layers on
-// screen is slice c.
+// real frames only. Step 3z (slice c) adds the hidden toggle below:
+// while generation presents through the second chain, the display link
+// unhides this view for the generated frame's refresh slot and hides it
+// again for the real frame's, so the two layers alternate on screen at
+// the panel rate. Production reached 60 fps / 120 presents per second
+// with the layer hidden (step 3y, Build #64); the toggle is purely a
+// display-side phase decision and never feeds back into production, so
+// its worst failure is a visual repeat or skip, not a stall.
 @interface ARMSX2GenView : UIView
 @end
 
@@ -31,9 +43,38 @@
 + (Class)layerClass { return [CAMetalLayer class]; }
 @end
 
+// LSFG step 3z (two-layer display sync, slice c): shared toggle state.
+// Written from the GS thread (enabled, on Initialize/Shutdown) and the
+// presenter thread (last generated present issue time), read from the
+// main thread's display-link tick. Atomics only — the tick must never
+// block on, or be blocked by, the production threads, and a torn or
+// one-refresh-stale read costs at most a visual repeat/skip.
+namespace {
+std::atomic<bool> s_gen_toggle_enabled{false};
+std::atomic<double> s_last_gen_present_time{0.0}; // CACurrentMediaTime base
+} // namespace
+
+namespace CocoaTools {
+void SetGenLayerDisplayToggleEnabled(bool enabled) {
+    s_gen_toggle_enabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled)
+        s_last_gen_present_time.store(0.0, std::memory_order_relaxed);
+}
+void NoteGenFramePresented() {
+    s_last_gen_present_time.store(CACurrentMediaTime(), std::memory_order_relaxed);
+}
+} // namespace CocoaTools
+
 @interface ARMSX2GameView ()
 @property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
 @property (nonatomic, strong) ARMSX2GenView *armsx2GenViewStorage;
+// Step 3z toggle counters (main thread only), logged and reset every
+// ~1200 enabled ticks so the session log shows the toggle actually
+// alternating at refresh cadence without flooding it.
+@property (nonatomic) NSUInteger armsx2GenToggleTicks;
+@property (nonatomic) NSUInteger armsx2GenToggleVisibleTicks;
+@property (nonatomic) NSUInteger armsx2GenToggleChanges;
+@property (nonatomic) NSUInteger armsx2GenToggleStaleTicks;
 @end
 
 #pragma mark - ARMSX2GameView
@@ -115,6 +156,65 @@
     }
 }
 - (void)armsx2FrameRateLinkTick:(CADisplayLink *)link {
+    // LSFG step 3z (slice c): alternate the generated layer on screen.
+    // The link is pinned to 120 Hz, so each tick decides visibility for
+    // the frame displayed at link.targetTimestamp. Generated and real
+    // presents are issued back to back once per produced frame (no
+    // pacing since step 3y — its 125/s issue cap was the period
+    // floor), so the phase reference is the last generated present's
+    // issue time: the generated frame owns the first refresh slot after
+    // its present, the real frame the next, and production at 60 fps
+    // makes the pattern repeat every two refreshes. No pacing is
+    // reintroduced: the toggle only reads timestamps, it never holds a
+    // present back, so the issue rate — and with it production — is
+    // exactly what step 3y measured. Phase drift or a late drawable
+    // shows up as one repeated or skipped generated frame, nothing
+    // worse; the gate never waits on this.
+    ARMSX2GenView *gen = self.armsx2GenViewStorage;
+    if (!gen)
+        return;
+    BOOL visible = NO;
+    if (s_gen_toggle_enabled.load(std::memory_order_relaxed)) {
+        const double gen_time = s_last_gen_present_time.load(std::memory_order_relaxed);
+        double interval = link.targetTimestamp - link.timestamp;
+        if (!(interval > 0.0) || interval > 0.05)
+            interval = 1.0 / 120.0;
+        const double age = link.targetTimestamp - gen_time;
+        self.armsx2GenToggleTicks++;
+        if (gen_time > 0.0 && age >= 0.0 && age <= 3.5 * interval) {
+            // Within the current pair of slots (the 3.5-interval bound
+            // also covers a tick that runs just before the next
+            // generated present is noted: age then reads one pair
+            // older and the phase is unchanged). First slot of the
+            // pair shows the generated frame, second the real one.
+            visible = std::fmod(age, 2.0 * interval) < interval;
+            if (visible)
+                self.armsx2GenToggleVisibleTicks++;
+        } else {
+            // No generated present recently: generation declined,
+            // paused, resizing or tearing down. Stay hidden so the
+            // real frame shows, exactly like the single-chain path.
+            self.armsx2GenToggleStaleTicks++;
+        }
+        if (self.armsx2GenToggleTicks >= 1200) {
+            Console.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu visible=%lu changes=%lu stale=%lu",
+                            (unsigned long)self.armsx2GenToggleTicks,
+                            (unsigned long)self.armsx2GenToggleVisibleTicks,
+                            (unsigned long)self.armsx2GenToggleChanges,
+                            (unsigned long)self.armsx2GenToggleStaleTicks);
+            self.armsx2GenToggleTicks = 0;
+            self.armsx2GenToggleVisibleTicks = 0;
+            self.armsx2GenToggleChanges = 0;
+            self.armsx2GenToggleStaleTicks = 0;
+        }
+    }
+    if (gen.hidden == visible) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        gen.hidden = !visible;
+        [CATransaction commit];
+        self.armsx2GenToggleChanges++;
+    }
 }
 - (CGFloat)armsx2NativeContentScale {
     UIScreen* screen = self.window.screen ?: UIScreen.mainScreen;

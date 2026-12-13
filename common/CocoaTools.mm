@@ -56,6 +56,17 @@ bool CocoaTools::CreateGenMetalLayer(WindowInfo* wi)
 	return false;
 }
 
+void CocoaTools::SetGenLayerDisplayToggleEnabled(bool enabled)
+{
+	// LSFG step 3z: no generated-frame view on macOS, nothing to toggle.
+	(void)enabled;
+}
+
+void CocoaTools::NoteGenFramePresented()
+{
+	// LSFG step 3z: see SetGenLayerDisplayToggleEnabled.
+}
+
 void CocoaTools::DestroyMetalLayer(WindowInfo* wi)
 {
 	if (![NSThread isMainThread])

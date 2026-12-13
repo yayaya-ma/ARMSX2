@@ -22,6 +22,18 @@ namespace CocoaTools
 	/// view; everywhere else this returns false and frame generation keeps
 	/// presenting generated frames through the main swap chain.
 	bool CreateGenMetalLayer(WindowInfo* wi);
+
+	/// LSFG step 3z (two-layer display sync, slice c): the generated-frame
+	/// layer starts hidden (step 3w) and only alternates on screen while
+	/// frame generation is actually presenting generated frames through
+	/// the second chain. GSLsfg enables the toggle when it adopts the
+	/// second chain and disables it on shutdown / single-chain fallback;
+	/// the presenter notes each generated present's issue time so the
+	/// frontend's display-link tick can phase the hidden toggle to the
+	/// refresh grid. Both are no-ops where there is no generated-frame
+	/// view (macOS). Callable from any thread; neither blocks.
+	void SetGenLayerDisplayToggleEnabled(bool enabled);
+	void NoteGenFramePresented();
 	std::optional<float> GetViewRefreshRate(const WindowInfo& wi);
 
 	/// Mark an NSMenu as the help menu

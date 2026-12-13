@@ -6,6 +6,7 @@
 #include "Config.h"
 #include "GS/GS.h"
 
+#include "common/CocoaTools.h"
 #include "common/Console.h"
 #include "common/FileSystem.h"
 #include "common/Path.h"
@@ -1499,8 +1500,37 @@ namespace GSLsfg
 
 	u32 GetMultiplier() { return s_active ? s_multiplier : 1u; }
 
+	// Step 3z (two-layer display sync, slice c): tell the frontend
+	// whether the generated-frame layer may alternate on screen, and
+	// note generated present issue times for its display-link tick to
+	// phase the hidden toggle against. Only Apple platforms have the
+	// generated-frame view; elsewhere these compile away and generated
+	// frames keep presenting through the main chain as before.
+	void SetGenDisplayToggle(bool enabled)
+	{
+#ifdef __APPLE__
+		CocoaTools::SetGenLayerDisplayToggleEnabled(enabled);
+#else
+		(void)enabled;
+#endif
+	}
+
+	void NoteGenPresented()
+	{
+#ifdef __APPLE__
+		CocoaTools::NoteGenFramePresented();
+#endif
+	}
+
 	void Shutdown()
 	{
+		// Step 3z: whatever happens below, the generated layer goes back
+		// to hidden and stays there until a later Initialize adopts the
+		// second chain again. First, so a re-initialisation (which calls
+		// Shutdown) never leaves the toggle running against a chain that
+		// is being torn down; the tick's staleness check would hide it
+		// within a few refreshes anyway, this just makes it immediate.
+		SetGenDisplayToggle(false);
 		// The step worker (below) runs the generation body. Since step 3c a
 		// job can still be outstanding when Shutdown runs — posting no
 		// longer waits — so the drain inside StopStepWorker is load-bearing
@@ -1689,6 +1719,13 @@ namespace GSLsfg
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
+		// Step 3z: the display toggle runs exactly while the second
+		// chain is adopted. Single-chain fallback (x3/x4, geometry or
+		// format mismatch, chain creation failure) leaves the generated
+		// layer hidden and the screen shows the main chain's presents
+		// exactly as before the split. The idempotent return above
+		// keeps the previous state, which is the same adoption state.
+		SetGenDisplayToggle(s_gen_swap_chain != nullptr);
 		Console.WriteLn("LSFG: frame generation active (%ux, %ux%u).", multiplier, extent.width, extent.height);
 		// Step 3w: which destination the generated frames take is the
 		// slice's independent variable, so say it in the log either
@@ -1696,7 +1733,7 @@ namespace GSLsfg
 		if (s_gen_swap_chain)
 		{
 			Console.WriteLn("[LSFG step3w] generated frames present through the second chain "
-							"(images=%u extra=%u, layer hidden).",
+							"(images=%u extra=%u, display toggle on).",
 				s_gen_swap_chain->GetImageCount(), s_gen_swap_chain->GetExtraAcquirableImages());
 		}
 		else if (gen_swap_chain)
@@ -1802,6 +1839,12 @@ namespace GSLsfg
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		VkSemaphore wait_sem = VK_NULL_HANDLE;
 		u32 image_index = 0;
+		// Step 3z: true only for generated frames presenting through
+		// the second (generated-layer) chain. The presenter notes the
+		// issue time of those so the frontend can phase the layer's
+		// hidden toggle; real frames and single-chain generated
+		// frames never touch the toggle.
+		bool generated = false;
 	};
 
 	std::thread s_presenter_thread;
@@ -1940,6 +1983,13 @@ namespace GSLsfg
 			const u64 pres_start = DiagNowNs();
 			s_presenter_last_issue_ns = pres_start;
 			const VkResult res = vkQueuePresentKHR(s_presenter_queue_handle, &present);
+			// Step 3z: stamp generated presents for the display toggle.
+			// Issue time, not completion: the tick compares it against
+			// refresh boundaries, and a present that lands too late for
+			// its slot simply shows a refresh late (visual repeat/skip,
+			// never a stall — the toggle never feeds back into here).
+			if (job.generated)
+				NoteGenPresented();
 			const u64 pres_ns = DiagNowNs() - pres_start;
 			// Step 3k: present-start intervals. If the GS submit blocks
 			// are drawable starvation, the presents feeding the pool
@@ -3279,7 +3329,8 @@ namespace GSLsfg
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
-			if (!EnqueuePresent({dst_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i]}))
+			if (!EnqueuePresent({dst_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i],
+					dst_chain != swap_chain}))
 			{
 				// The presenter is stopping (shutdown on this same thread makes
 				// this unreachable in practice): present directly, waiting on
@@ -3289,6 +3340,10 @@ namespace GSLsfg
 					&slot.done_sems[i], 1, dst_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
 				if (vkQueuePresentKHR(present_queue, &present) != VK_SUCCESS)
 					break;
+				// Step 3z: direct-present fallback stamps the toggle
+				// exactly like the presenter path does.
+				if (dst_chain != swap_chain)
+					NoteGenPresented();
 			}
 			presented_generated++;
 		}
