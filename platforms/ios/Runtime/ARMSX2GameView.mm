@@ -63,13 +63,17 @@ namespace {
 constexpr unsigned kMaxGenLayers = 3;
 std::atomic<bool> s_gen_toggle_enabled{false};
 std::atomic<unsigned> s_gen_toggle_layer_count{0};
-std::atomic<double> s_last_gen_present_time[kMaxGenLayers]{}; // CACurrentMediaTime base
+// CACurrentMediaTime base. Only index 0 (the present group's head)
+ // is read by the tick; the other slots are noted for symmetry and
+ // future phase work.
+std::atomic<double> s_last_gen_present_time[kMaxGenLayers]{};
 } // namespace
 
 namespace CocoaTools {
 void SetGenLayerDisplayToggleEnabled(bool enabled, unsigned gen_layer_count) {
-    s_gen_toggle_enabled.store(enabled, std::memory_order_relaxed);
+    // Count before enabled, so a tick never sees "enabled, count 0".
     s_gen_toggle_layer_count.store(enabled ? gen_layer_count : 0, std::memory_order_relaxed);
+    s_gen_toggle_enabled.store(enabled, std::memory_order_relaxed);
     if (!enabled) {
         for (auto& t : s_last_gen_present_time)
             t.store(0.0, std::memory_order_relaxed);
@@ -139,10 +143,9 @@ void NoteGenFramePresented(unsigned index) {
     }
     return self;
 }
-- (UIView *)armsx2GenView {
-    return [self armsx2GenViewAtIndex:0];
-}
 - (UIView *)armsx2GenViewAtIndex:(NSUInteger)index {
+    if (index >= kMaxGenLayers)
+        return nil;
     [self armsx2EnsureGenViewAtIndex:index];
     return self.armsx2GenViews[index];
 }
@@ -186,8 +189,9 @@ void NoteGenFramePresented(unsigned index) {
 // silently caps LSFG frame generation at 60 displayed frames no matter the
 // multiplier. CADisableMinimumFrameDurationOnPhone in the app's Info.plist
 // covers a standalone install, but a LiveContainer guest runs under the
-// host's plist, so the request has to happen in-process as well. The tick
-// does no work; the link's frame rate range is the whole point.
+// host's plist, so the request has to happen in-process as well. The
+// link's frame rate range is the point; its tick also drives the LSFG
+// generated-layer display toggle below.
 - (void)armsx2UpdateFrameRateLink {
     if (self.window) {
         if (!self.armsx2FrameRateLink) {
@@ -204,7 +208,12 @@ void NoteGenFramePresented(unsigned index) {
         }
         self.armsx2FrameRateLink.paused = NO;
     } else {
-        self.armsx2FrameRateLink.paused = YES;
+        // Invalidate rather than pause: the link retains its target
+        // and the run loop retains the link, so a paused link would
+        // keep this view alive forever and dealloc unreachable. The
+        // link is recreated on the next move into a window.
+        [self.armsx2FrameRateLink invalidate];
+        self.armsx2FrameRateLink = nil;
     }
 }
 - (void)armsx2FrameRateLinkTick:(CADisplayLink *)link {
@@ -417,14 +426,12 @@ void NoteGenFramePresented(unsigned index) {
     const CGFloat scale = [self armsx2NativeContentScale];
     self.contentScaleFactor = scale;
     self.layer.contentsScale = scale;
-    ((CAMetalLayer*)self.layer).contentsScale = scale;
     // Step 3w: the generated-frame layer must match the game layer's
     // scale exactly, or its swap chain geometry would differ from the
     // real frame's and GSLsfg would fall back to the single chain.
     for (ARMSX2GenView *gen in self.armsx2GenViews) {
         gen.contentScaleFactor = scale;
         gen.layer.contentsScale = scale;
-        ((CAMetalLayer*)gen.layer).contentsScale = scale;
     }
 }
 - (void)layoutSubviews {

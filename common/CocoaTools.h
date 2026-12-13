@@ -12,6 +12,12 @@ struct WindowInfo;
 /// Helper functions for things that need Objective-C
 namespace CocoaTools
 {
+	/// On success wi->surface_handle holds a retained CAMetalLayer
+	/// owned by the caller; release it with DestroyMetalLayer on the
+	/// same WindowInfo (which nulls the handle, so a second destroy
+	/// on that same struct is a no-op — destroying a copy is not).
+	/// If surface_handle is already set, both creators return true
+	/// without touching it, so callers must pass a cleared handle.
 	bool CreateMetalLayer(WindowInfo* wi);
 	void DestroyMetalLayer(WindowInfo* wi);
 
@@ -23,11 +29,13 @@ namespace CocoaTools
 	/// views; everywhere else this returns false and frame generation keeps
 	/// presenting generated frames through the main swap chain.
 	///
-	/// N-layer slice 1: index selects which generated layer (0 is the
-	/// step 3w layer; higher indices are created on demand for x3/x4,
+	/// N-layer: index selects which generated layer (0 is the step
+	/// 3w layer; higher indices are created on demand for x3/x4,
 	/// where each generated frame in display order gets its own layer
-	/// and drawable pool). Only index 0 is requested so far, so x2
-	/// behaviour is unchanged.
+	/// and drawable pool). wi->surface_handle must be cleared before
+	/// the call (see CreateMetalLayer); passing the main window's
+	/// handle through would hand back the main layer and silently
+	/// merge the pools the split exists to separate.
 	bool CreateGenMetalLayer(WindowInfo* wi, unsigned index = 0);
 
 	/// LSFG step 3z (two-layer display sync, slice c): the generated-frame

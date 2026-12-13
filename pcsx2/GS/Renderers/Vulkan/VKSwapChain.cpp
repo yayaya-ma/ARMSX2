@@ -1054,6 +1054,10 @@ bool VKSwapChain::CreateSwapChain()
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateSwapchainKHR failed: ");
+		// The old handle was retired into old_swap_chain above and
+		// m_swap_chain is null, so nothing else can reach it.
+		if (old_swap_chain != VK_NULL_HANDLE)
+			vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), old_swap_chain, nullptr);
 		return false;
 	}
 
@@ -1357,7 +1361,17 @@ bool VKSwapChain::RecreateSurface(const WindowInfo& new_wi)
 void VKSwapChain::DestroySurface()
 {
 	if (m_surface == VK_NULL_HANDLE)
+	{
+#if defined(__APPLE__)
+		// Surface creation can fail after CreateMetalLayer /
+		// CreateGenMetalLayer retained a layer into surface_handle;
+		// release it here or the retain leaks when m_window_info is
+		// next overwritten.
+		if (m_window_info.type == WindowInfo::Type::MacOS && m_window_info.surface_handle)
+			CocoaTools::DestroyMetalLayer(&m_window_info);
+#endif
 		return;
+	}
 
 	DestroyVulkanSurface(GSDeviceVK::GetInstance()->GetVulkanInstance(), &m_window_info, m_surface);
 	m_surface = VK_NULL_HANDLE;

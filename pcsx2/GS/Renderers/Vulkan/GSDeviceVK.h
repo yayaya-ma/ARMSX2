@@ -683,16 +683,15 @@ public:
 
 private:
 	std::unique_ptr<VKSwapChain> m_swap_chain;
-	// LSFG step 3w (two-layer split): the generated-frame swap chain on
-	// its own CAMetalLayer, owned here so its creation, resize and
-	// teardown share the main chain's paths and presenter drains. Null
-	// whenever frame generation is off, unavailable, above x2, or the
-	// second layer/chain could not be created — GSLsfg then presents
-	// generated frames through m_swap_chain as before.
-	// N-layer slice 1: an array by generated-layer index, sized for
-	// the multiplier cap (4 -> 3 generated layers). Only index 0 is
-	// ever created so far; the rest stay null and every path below
-	// loops the array, so x2 behaviour is unchanged.
+	// LSFG N-layer split: the generated-frame swap chains, each on
+	// its own CAMetalLayer, owned here so creation, resize and
+	// teardown share the main chain's paths and presenter drains.
+	// Indexed by generated-layer index, sized for the multiplier cap
+	// (4 -> 3 generated layers); entries stay null whenever frame
+	// generation is off, unavailable, or a layer/chain could not be
+	// created — GSLsfg then presents generated frames through
+	// m_swap_chain as before. GSLsfg borrows these pointers, so every
+	// path that resets an entry calls GSLsfg::Shutdown() first.
 	static constexpr size_t MAX_GEN_SWAP_CHAINS = 3;
 	std::array<std::unique_ptr<VKSwapChain>, MAX_GEN_SWAP_CHAINS> m_gen_swap_chains;
 	bool m_resize_requested = false;
@@ -946,7 +945,7 @@ private:
 	/// generation job and draining the presenter, whose queued jobs
 	/// carry its handle). Returns whether a usable chain exists
 	/// afterwards; false is not fatal — frame generation falls back
-	/// to the main chain. N-layer slice 1: only index 0 is requested.
+	/// to the main chain.
 	bool EnsureGenSwapChain(unsigned index = 0);
 
 	void DestroyResources();

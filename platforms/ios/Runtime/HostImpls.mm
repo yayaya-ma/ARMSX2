@@ -728,10 +728,9 @@ namespace CocoaTools {
         // 1->0 at swapchain creation.
         {
             CAMetalLayer* mtl = (__bridge CAMetalLayer*)layer;
-            Console.WriteLn("[LSFG step3v] layer pre-swapchain: maximumDrawableCount=%lu "
+            DevCon.WriteLn("LSFG layer pre-swapchain: maximumDrawableCount=%lu "
                             "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
                             "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f",
-                index,
                 (unsigned long)mtl.maximumDrawableCount,
                 (int)mtl.allowsNextDrawableTimeout,
                 (int)mtl.presentsWithTransaction,
@@ -742,18 +741,18 @@ namespace CocoaTools {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
                     // 3v revert: report the flag as-is; do not re-assert.
-                    const BOOL flipped = retained.presentsWithTransaction;
-                    Console.WriteLn("[LSFG step3v] layer post-swapchain: maximumDrawableCount=%lu "
+                    const BOOL pwt_now = retained.presentsWithTransaction;
+                    DevCon.WriteLn("LSFG layer post-swapchain: maximumDrawableCount=%lu "
                                     "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
                                     "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f "
-                                    "pwt_set=%d",
+                                    "pwt_now=%d",
                         (unsigned long)retained.maximumDrawableCount,
                         (int)retained.allowsNextDrawableTimeout,
                         (int)retained.presentsWithTransaction,
                         (int)retained.framebufferOnly,
                         (unsigned long)retained.pixelFormat,
                         retained.drawableSize.width, retained.drawableSize.height,
-                        (int)flipped);
+                        (int)pwt_now);
                 });
         }
 
@@ -802,9 +801,10 @@ namespace CocoaTools {
         // same form as the step 3v main-layer line.
         {
             CAMetalLayer* mtl = (__bridge CAMetalLayer*)layer;
-            Console.WriteLn("[LSFG step3w] gen layer %u: maximumDrawableCount=%lu "
+            DevCon.WriteLn("LSFG gen layer %u: maximumDrawableCount=%lu "
                             "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
                             "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f hidden=%d",
+                index,
                 (unsigned long)mtl.maximumDrawableCount,
                 (int)mtl.allowsNextDrawableTimeout,
                 (int)mtl.presentsWithTransaction,

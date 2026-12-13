@@ -73,6 +73,11 @@ namespace GSLsfg
 		// rewritten under an unchanged path.
 		bool s_dll_checked = false;
 		bool s_dll_ok = false;
+		// Bumped whenever the DLL path changes or the file is rewritten
+		// under the same path, so Initialize's idempotent check cannot
+		// keep running the previous DLL's shaders after a re-import.
+		std::atomic<u32> s_dll_generation{0};
+		u32 s_active_dll_generation = 0;
 
 		// What the overlay reports. Written from the GS thread in the present path, read from
 		// whichever thread draws the OSD, so both are atomic rather than mutex'd — a recent
@@ -115,6 +120,7 @@ namespace GSLsfg
 			return;
 		s_dll_path = std::move(path);
 		s_dll_checked = false;
+		s_dll_generation.fetch_add(1, std::memory_order_relaxed);
 		// A new DLL deserves a fresh attempt; the previous failure may have been this file.
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_shaders.store(false, std::memory_order_relaxed);
@@ -126,6 +132,7 @@ namespace GSLsfg
 	{
 		std::unique_lock lock(s_dll_mutex);
 		s_dll_checked = false;
+		s_dll_generation.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// By value: a reference would outlive the lock.
@@ -911,7 +918,11 @@ namespace GSLsfg
 			s_gpu_ns_sum = 0.0;
 			s_gpu_samples = 0;
 			// In the log every ten seconds, so a session can be measured without the overlay.
-			if (gpu_ms > 0.0f && ++s_gpu_log_windows >= 10)
+			// The 10 s window runs on wall time, not GPU samples: a
+			// window where generation never ran (acquire failing
+			// throughout) is exactly the one the anomaly line and the
+			// counter reset must not skip.
+			if (++s_gpu_log_windows >= 10)
 			{
 				s_gpu_log_windows = 0;
 				// N-layer slice 4: the detailed lines below are dev-log
@@ -1629,7 +1640,17 @@ namespace GSLsfg
 		StopPresenter();
 
 		if (!s_active && s_cmd_pool == VK_NULL_HANDLE && !s_frame_gen)
+		{
+			// Still drop borrowed-chain and status state: callers
+			// destroy the generated chains right after Shutdown, and
+			// a stale adopted pointer or no-headroom flag must not
+			// outlive them into the next session.
+			s_gen_swap_chains = {};
+			s_gen_swap_chain_count = 0;
+			s_no_headroom.store(false, std::memory_order_relaxed);
+			s_display_fps.store(0.0f, std::memory_order_relaxed);
 			return;
+		}
 
 		// Everything below is destroyed immediately rather than through PCSX2's deferred path, so
 		// the device has to be idle first. FrameGen's destructor idles as well; this covers our
@@ -1731,7 +1752,8 @@ namespace GSLsfg
 		if (s_active && extent.width == s_extent.width && extent.height == s_extent.height &&
 			format == s_format && multiplier == s_multiplier && same_gen_chains &&
 			GSConfig.LsfgPerformance == s_performance_requested && GSConfig.LsfgFp16 == s_fp16_requested &&
-			flow_scale_percent == s_flow_scale_percent)
+			flow_scale_percent == s_flow_scale_percent &&
+			s_dll_generation.load(std::memory_order_relaxed) == s_active_dll_generation)
 		{
 			return true; // idempotent; nothing changed
 		}
@@ -1830,6 +1852,7 @@ namespace GSLsfg
 		s_gen_swap_chain_count = adopted_gen_count;
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_headroom.store(false, std::memory_order_relaxed);
+		s_active_dll_generation = s_dll_generation.load(std::memory_order_relaxed);
 
 		// Step 3z: the display toggle runs exactly while the split is
 		// adopted. N-layer slice 3 generalises its slot phase to the
@@ -2856,8 +2879,15 @@ namespace GSLsfg
 			empty.signalSemaphoreCount = 0;
 			empty.pSignalSemaphores = nullptr;
 		}
-		if (slot_fence != VK_NULL_HANDLE)
-			vkQueueSubmit(queue, 1, &empty, slot_fence);
+		if (slot_fence != VK_NULL_HANDLE &&
+			vkQueueSubmit(queue, 1, &empty, slot_fence) != VK_SUCCESS)
+		{
+			// The slot fence will never signal; latch the failure so
+			// frame generation stops instead of declining on this
+			// slot's wait every frame.
+			Console.Error("LSFG: empty submit failed; frame generation turned off.");
+			s_init_failed.store(true, std::memory_order_relaxed);
+		}
 	}
 
 	// Step 3r: the merged submit itself failed, so the GS buffers were
@@ -2875,12 +2905,17 @@ namespace GSLsfg
 		empty.pSignalSemaphores = &render_finished;
 		std::unique_lock lock(s_graphics_queue_submit_mutex);
 		VkQueue queue = GSDeviceVK::GetInstance()->GetGraphicsQueue();
-		vkQueueSubmit(queue, 1, &empty, deferred.fence);
+		bool ok = vkQueueSubmit(queue, 1, &empty, deferred.fence) == VK_SUCCESS;
 		if (slot_fence != VK_NULL_HANDLE)
 		{
 			empty.signalSemaphoreCount = 0;
 			empty.pSignalSemaphores = nullptr;
-			vkQueueSubmit(queue, 1, &empty, slot_fence);
+			ok = (vkQueueSubmit(queue, 1, &empty, slot_fence) == VK_SUCCESS) && ok;
+		}
+		if (!ok)
+		{
+			Console.Error("LSFG: empty submit failed; frame generation turned off.");
+			s_init_failed.store(true, std::memory_order_relaxed);
 		}
 	}
 
@@ -3423,7 +3458,12 @@ namespace GSLsfg
 			{
 				VkSubmitInfo empty = {};
 				empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-				vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &empty, slot.fence);
+				if (vkQueueSubmit(GSDeviceVK::GetInstance()->GetGraphicsQueue(), 1, &empty, slot.fence) !=
+					VK_SUCCESS)
+				{
+					Console.Error("LSFG: empty submit failed; frame generation turned off.");
+					s_init_failed.store(true, std::memory_order_relaxed);
+				}
 				s_diag_cyc_deferred_n.fetch_add(1, std::memory_order_relaxed);
 			}
 			w_call_end = DiagNowNs();
@@ -3487,8 +3527,14 @@ namespace GSLsfg
 				// consumed exactly once.
 				const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 					&slot.done_sems[i], 1, dst_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
-				if (vkQueuePresentKHR(present_queue, &present) != VK_SUCCESS)
-					break;
+				// SUBOPTIMAL still presents (and consumes the wait
+				// semaphore), exactly as the presenter path treats
+				// it; breaking here would leave the remaining
+				// done-semaphores signalled and unconsumed.
+				const VkResult present_res = vkQueuePresentKHR(present_queue, &present);
+				if (present_res != VK_SUCCESS && present_res != VK_SUBOPTIMAL_KHR)
+					Console.Warning("LSFG: direct present failed (%d); frame dropped.",
+						static_cast<int>(present_res));
 				// Step 3z: direct-present fallback stamps the toggle
 				// exactly like the presenter path does.
 				if (gen_layer_index >= 0)

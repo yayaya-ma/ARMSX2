@@ -1970,6 +1970,17 @@
         }
       }
     },
+    "Please choose the Lossless.dll file from your Lossless Scaling installation." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lossless ScalingのインストールフォルダにあるLossless.dllファイルを選んでください。"
+          }
+        }
+      }
+    },
     "Makes the first controller Player 2 and the second controller Player 1, so a single controller can play on the Player 2 side. Applies to the normal ports only, not multitap slots. Restart the game to apply." : {
       "extractionState" : "manual",
       "localizations" : {

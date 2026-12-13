@@ -3824,7 +3824,7 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 		{
 			if (gen_chain && !gen_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
 			{
-				Console.Error("[LSFG step3w] failed to resize a generated-frame swap chain; dropping it.");
+				Console.Error("LSFG: failed to resize a generated-frame swap chain; dropping it.");
 				if (!dropping_gen_chain)
 				{
 					dropping_gen_chain = true;
@@ -3855,6 +3855,10 @@ void GSDeviceVK::DestroySurface()
 	// chains — the presenter queue is shared and its jobs carry either
 	// chain's handle.
 	GSLsfg::DrainPresenterForSwapChainTeardown();
+	// GSLsfg holds borrowed pointers to the generated chains; drop
+	// its adopted state before the chains themselves go away, or a
+	// later RenderBlankFrame/present dereferences freed chains.
+	GSLsfg::Shutdown();
 	WaitForGPUIdle();
 	for (auto& gen_chain : m_gen_swap_chains)
 		gen_chain.reset();
@@ -3918,7 +3922,9 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	{
 		pxFailRel("Failed to update swap chain present mode.");
 		// Step 3w: the generated-frame chains do not outlive the main
-		// chain they mirror.
+		// chain they mirror. Shutdown first: GSLsfg's adopted
+		// pointers borrow these chains.
+		GSLsfg::Shutdown();
 		for (auto& gen_chain : m_gen_swap_chains)
 			gen_chain.reset();
 		m_swap_chain.reset();
@@ -3932,7 +3938,8 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 		{
 			if (gen_chain && !gen_chain->SetPresentMode(present_mode))
 			{
-				Console.Error("[LSFG step3w] failed to update a generated-frame present mode; dropping it.");
+				Console.Error("LSFG: failed to update a generated-frame present mode; dropping it.");
+				GSLsfg::Shutdown();
 				gen_chain.reset();
 			}
 		}
@@ -4027,6 +4034,24 @@ bool GSDeviceVK::EnsureGenSwapChain(unsigned index)
 	// take frame generation (or the renderer) down with it.
 	if (!m_swap_chain || index >= MAX_GEN_SWAP_CHAINS)
 		return false;
+	// Creation failure latch: without it a layer/surface that cannot
+	// be created is retried (and error-logged) on every present.
+	// Keyed by geometry, so a resize retries; the split falling back
+	// to the main chain is the designed degradation, not an error
+	// worth repeating at frame rate.
+	static u32 s_gen_create_failed_w[MAX_GEN_SWAP_CHAINS]{};
+	static u32 s_gen_create_failed_h[MAX_GEN_SWAP_CHAINS]{};
+	static const void* s_gen_create_failed_window[MAX_GEN_SWAP_CHAINS]{};
+	if (!m_gen_swap_chains[index] && s_gen_create_failed_w[index] != 0 &&
+		s_gen_create_failed_w[index] == m_swap_chain->GetImageWidth() &&
+		s_gen_create_failed_h[index] == m_swap_chain->GetImageHeight() &&
+		s_gen_create_failed_window[index] == m_window_info.window_handle)
+		return false;
+	const auto latch_failure = [&]() {
+		s_gen_create_failed_w[index] = m_swap_chain->GetImageWidth();
+		s_gen_create_failed_h[index] = m_swap_chain->GetImageHeight();
+		s_gen_create_failed_window[index] = m_window_info.window_handle;
+	};
 	std::unique_ptr<VKSwapChain>& gen_swap_chain = m_gen_swap_chains[index];
 
 	if (gen_swap_chain)
@@ -4056,16 +4081,18 @@ bool GSDeviceVK::EnsureGenSwapChain(unsigned index)
 	gen_wi.surface_handle = nullptr; // CreateGenMetalLayer fills it with the generated layer
 	if (!CocoaTools::CreateGenMetalLayer(&gen_wi, index))
 	{
-		Console.Error("[LSFG step3w] no generated-frame layer; generated frames stay on the main chain.");
+		Console.Error("LSFG: no generated-frame layer; generated frames stay on the main chain.");
+		latch_failure();
 		return false;
 	}
 
 	VkSurfaceKHR surface = VKSwapChain::CreateVulkanSurface(m_instance, m_physical_device, &gen_wi);
 	if (surface == VK_NULL_HANDLE)
 	{
-		Console.Error("[LSFG step3w] failed to create the generated-frame surface; "
+		Console.Error("LSFG: failed to create the generated-frame surface; "
 					  "generated frames stay on the main chain.");
 		CocoaTools::DestroyMetalLayer(&gen_wi);
+		latch_failure();
 		return false;
 	}
 
@@ -4077,12 +4104,13 @@ bool GSDeviceVK::EnsureGenSwapChain(unsigned index)
 		3, static_cast<int>(index));
 	if (!gen_swap_chain)
 	{
-		Console.Error("[LSFG step3w] failed to create the generated-frame swap chain; "
+		Console.Error("LSFG: failed to create the generated-frame swap chain; "
 					  "generated frames stay on the main chain.");
+		latch_failure();
 		return false;
 	}
 
-	Console.WriteLn("[LSFG step3w] generated-frame swap chain %u created: images=%u extra=%u %ux%u "
+	Console.WriteLn("LSFG: generated-frame swap chain %u created: images=%u extra=%u %ux%u "
 					"(layer hidden).",
 		index, gen_swap_chain->GetImageCount(), gen_swap_chain->GetExtraAcquirableImages(),
 		gen_swap_chain->GetImageWidth(), gen_swap_chain->GetImageHeight());
@@ -4143,7 +4171,8 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 	{
 		if (gen_chain && !gen_chain->RebuildSwapChain(present_mode))
 		{
-			Console.Error("[LSFG step3w] failed to rebuild a generated-frame swap chain; dropping it.");
+			Console.Error("LSFG: failed to rebuild a generated-frame swap chain; dropping it.");
+			GSLsfg::Shutdown();
 			gen_chain.reset();
 		}
 	}

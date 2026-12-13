@@ -28,11 +28,10 @@ class VKSwapChain;
 /// build whose fetch did not produce the library), so call sites need no #ifdef of their own.
 namespace GSLsfg
 {
-	/// N-layer slice 1: maximum generated-frame layers the split can
-	/// use — one per generated frame in display order at the multiplier
-	/// cap of 4. Containers are sized by this even though only layer 0
-	/// is created/adopted so far (x2); x3/x4 still fall back to the
-	/// single chain until a later slice creates the extra chains.
+	/// Maximum generated-frame layers the split can use — one per
+	/// generated frame in display order at the multiplier cap of 4.
+	/// Containers are sized by this; adoption is all-or-nothing per
+	/// multiplier (see Initialize).
 	inline constexpr u32 MAX_GEN_LAYERS = 3;
 
 	/// Why frame generation is unavailable, for the UI to explain rather than just grey a row out.
@@ -142,8 +141,8 @@ namespace GSLsfg
 	/// and an image to spare, and generated frame i is then routed
 	/// to chain i. Anything else falls back to presenting generated
 	/// frames through swap_chain exactly as before the split. The
-	/// display toggle still runs at x2 only (slice 3 generalises
-	/// it), so above x2 the generated layers stay hidden. The
+	/// display toggle alternates the adopted layers in N slots at
+	/// every multiplier. The
 	/// caller owns all chains and must drain the presenter
 	/// (DrainPresenterForSwapChainTeardown) before destroying any
 	/// of them, as for the main chain alone.

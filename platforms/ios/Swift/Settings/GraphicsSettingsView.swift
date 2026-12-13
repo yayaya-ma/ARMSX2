@@ -10,12 +10,22 @@ struct GraphicsSettingsView: View {
     /// needed to read the source.
     private func importLosslessDll(from source: URL) {
         let destination = URL.documentsDirectory.appendingPathComponent("Lossless.dll")
+        // The core reads the interpolation shaders out of this file by
+        // resource id, so anything not actually named Lossless.dll is a
+        // wrong pick, not an import.
+        guard source.lastPathComponent.lowercased() == "lossless.dll" else {
+            lsfgImportError = settings.localized("Please choose the Lossless.dll file from your Lossless Scaling installation.")
+            return
+        }
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
-            try FileManager.default.copyItem(at: source, to: destination)
+            // Copy beside the destination and swap atomically, so a
+            // failed import never deletes a working DLL.
+            let staging = URL.documentsDirectory.appendingPathComponent("Lossless.dll.importing")
+            try? FileManager.default.removeItem(at: staging)
+            try FileManager.default.copyItem(at: source, to: staging)
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
             settings.lsfgDllPath = destination.path
+            lsfgImportError = nil
         } catch {
             lsfgImportError = error.localizedDescription
         }
