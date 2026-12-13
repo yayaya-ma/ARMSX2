@@ -626,6 +626,8 @@ namespace GSLsfg
 	// pdrain growth and the wsub vending wait it is meant to buy
 	// back. presint's minimum is the other half of the check: it
 	// should sit at the pacing interval instead of ~0.
+		// Step 3y sets the interval to 0, so pace n/tot must
+		// read 0; a nonzero count means pacing crept back in.
 		std::atomic<u64> s_diag_pace_ns{0};
 		std::atomic<u64> s_diag_pace_max_ns{0};
 		std::atomic<u32> s_diag_pace_n{0};
@@ -1863,7 +1865,25 @@ namespace GSLsfg
 	// unbounded swap-chain one) can each absorb at most
 	// queue-depth intervals (~64 ms worst case) and always make
 	// progress.
-	constexpr u64 PRESENTER_PACE_INTERVAL_NS = 8'000'000;
+	//
+	// Step 3y disables the pacing (interval 0). On device
+	// (Build #63) the step 3x relaxation was used every frame
+	// (pdrain r1 ~= pdrain n) yet the period stayed ~20 ms at
+	// ~500 frames per window: the pacing grid itself is the
+	// limiter now. An 8.0 ms minimum interval caps issue at
+	// 125 presents/s, and 60 fps production needs 120/s, so
+	// the grid saturates with no slack for jitter and the
+	// cycle settles a present-slot below target. Pacing was a
+	// single-pool remedy — staggering releases so vending
+	// found a drawable back — and the step 3w two-layer split
+	// removed that pressure (wsub call ~1.2 ms/frame), leaving
+	// only its issue-rate cap. The machinery stays in place,
+	// inert at interval 0 (pace n/tot must read 0), because
+	// the display-sync slice may reintroduce a grid for phase
+	// alignment between the two layers; if it does, it should
+	// pace to the refresh phase, not to a fixed minimum
+	// interval that caps throughput.
+	constexpr u64 PRESENTER_PACE_INTERVAL_NS = 0;
 	u64 s_presenter_last_issue_ns = 0; // presenter thread only
 
 	void PresenterLoop()
@@ -1896,8 +1916,12 @@ namespace GSLsfg
 			// Build #58 brought the ~1 s blocks back. Step 3x
 			// allows it again only under the step 3w two-layer
 			// split; the decline and teardown drains stay strict
-			// either way.)
-			if (!stopping && s_presenter_last_issue_ns != 0)
+			// either way. Step 3y sets the interval to 0 — the
+			// grid's 125/s issue cap was the period floor at
+			// Build #63 — so this hold is inert until a future
+			// display-sync slice reintroduces pacing for phase
+			// alignment.)
+			if (PRESENTER_PACE_INTERVAL_NS != 0 && !stopping && s_presenter_last_issue_ns != 0)
 			{
 				const u64 earliest_ns = s_presenter_last_issue_ns + PRESENTER_PACE_INTERVAL_NS;
 				const u64 now_ns = DiagNowNs();

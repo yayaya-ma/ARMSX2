@@ -224,6 +224,17 @@ namespace GSLsfg
 	/// the definition; the blockdiag pdrain r1 field counts
 	/// passes that used the relaxation and must read 0
 	/// whenever the split is not in effect.
+	///
+	/// Step 3y disables presenter pacing (minimum issue
+	/// interval 8.0 ms -> 0): on device (Build #63) the
+	/// relaxation above was used every frame (r1 ~= pdrain n)
+	/// yet the period stayed ~20 ms, because the pacing grid
+	/// caps issue at 125 presents/s and 60 fps production
+	/// needs 120/s. Pacing was a single-pool remedy; after
+	/// the two-layer split only its issue-rate cap remains.
+	/// The gate, its relaxation and all diag are unchanged;
+	/// pacing may return in the display-sync slice for phase
+	/// alignment between the layers.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3r: the GS thread's present submission, handed to frame
