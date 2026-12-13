@@ -220,6 +220,8 @@ namespace GSLsfg
 
 	float GetDisplayFPS() { return s_display_fps.load(std::memory_order_relaxed); }
 
+	bool DiagnosticsEnabled() { return Log::GetMaxLevel() >= LOGLEVEL_DEV; }
+
 	std::string GetStatusText()
 	{
 		// Nothing at all when the user has not asked for frame generation — an overlay line for a
@@ -519,8 +521,8 @@ namespace GSLsfg
 		int s_diag_last_acquire = 0; // VkResult of that acquire
 		u32 s_diag_presented = 0;    // generated frames actually presented
 		// N-layer slice 2: generated presents per adopted layer index,
-		// printed on the [LSFG nlayer] line below. Temporary
-		// measurement; slice 4 (diagnostics cleanup) removes or folds it.
+		// printed on the [LSFG nlayer] dev line below (slice 4 moved
+		// the periodic lines behind Verbose Logging).
 		std::array<u32, MAX_GEN_LAYERS> s_diag_gen_presented = {};
 		u64 s_diag_slotwait_ns = 0;  // GS thread: waiting for this frame's slot fence
 		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
@@ -760,6 +762,8 @@ namespace GSLsfg
 
 		void DiagUpdateMax(std::atomic<u64>& slot, u64 value)
 		{
+			if (!DiagnosticsEnabled())
+				return;
 			u64 prev = slot.load(std::memory_order_relaxed);
 			while (prev < value && !slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
 			{
@@ -768,6 +772,8 @@ namespace GSLsfg
 
 		void DiagUpdateMin(std::atomic<u64>& slot, u64 value)
 		{
+			if (!DiagnosticsEnabled())
+				return;
 			u64 prev = slot.load(std::memory_order_relaxed);
 			while ((prev == 0 || prev > value) &&
 				!slot.compare_exchange_weak(prev, value, std::memory_order_relaxed))
@@ -841,6 +847,8 @@ namespace GSLsfg
 		/// one that produced the `wanted` the job is about to carry.
 		void NotePacerDiag(const Vulkan::FrameGenPacerDiag& d)
 		{
+			if (!DiagnosticsEnabled())
+				return;
 			s_diag_pacer_calls++;
 			s_diag_pacer_want[std::min<size_t>(d.generations, 3)]++;
 			switch (d.zero)
@@ -906,10 +914,35 @@ namespace GSLsfg
 			if (gpu_ms > 0.0f && ++s_gpu_log_windows >= 10)
 			{
 				s_gpu_log_windows = 0;
-				Console.WriteLn("LSFG GPU: %.2f ms per frame (%ux%u %s%s).", gpu_ms, s_last_run_extent.width,
+				// N-layer slice 4: the detailed lines below are dev-log
+				// only (Verbose Logging); in normal play this window is
+				// silent unless something actually went wrong in it —
+				// a >50 ms submit block (the drawable-starvation
+				// signature steps 3k-3u hunted), a presenter drain that
+				// hit its bound, or a failed generated-frame acquire.
+				// Peek before the dev lines exchange the counters away.
+				{
+					const u32 big = s_diag_gs_call_big.load(std::memory_order_relaxed) +
+						s_diag_w_call_big.load(std::memory_order_relaxed);
+					const u32 tmo = s_diag_pdrain_tmo.load(std::memory_order_relaxed);
+					if (big > 0 || tmo > 0 || s_diag_acquire_fail > 0)
+					{
+						Console.Warning("LSFG: anomaly in the last 10 s: big submit blocks=%u, "
+										"presenter drain timeouts=%u, generated-frame acquire "
+										"failures=%u (last result %d). Enable Verbose Logging for "
+										"the detailed LSFG diagnostics.",
+							big, tmo, s_diag_acquire_fail, s_diag_last_acquire);
+					}
+				}
+				// The swap chain's acquire statistics exist only for the
+				// dev line below; keep their per-acquire timestamps off
+				// in normal play, and follow a mid-session Verbose
+				// Logging toggle within one window.
+				VKSwapChain::SetPresentStatsEnabled(DiagnosticsEnabled());
+				DevCon.WriteLn("LSFG GPU: %.2f ms per frame (%ux%u %s%s).", gpu_ms, s_last_run_extent.width,
 					s_last_run_extent.height, s_last_run_game ? "game image" : "screen",
 					s_fp16_active.load(std::memory_order_relaxed) ? ", fp16" : "");
-				Console.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
+				DevCon.WriteLn("LSFG diag: frames=%u nocontent=%u other=%u pacer0=%u noavail=%u acqfail=%u "
 								"(last=%d) presented=%u. pacer: calls=%u w0=%u w1=%u w2=%u w3=%u zceil=%u zfirst=%u "
 								"znonpos=%u zslow=%u zburst=%u zstab=%u zeexit=%u zunav=%u zfix=%u ztgt=%u raw=%.1f/%.1f/%.1f "
 								"sm=%.1f/%.1f/%.1f tgt=%.0f ceil=%u lim=%u.",
@@ -926,15 +959,15 @@ namespace GSLsfg
 					s_diag_pacer_raw_n ? s_diag_pacer_sm_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
 					static_cast<double>(s_diag_pacer_sm_max_ms),
 					static_cast<double>(s_diag_pacer_target), s_diag_pacer_ceiling, s_diag_pacer_limit);
-				// N-layer slice 2 measurement (slice 4 cleans up): which
+				// N-layer slice 2 measurement: which
 				// multiplier ran, how many generated chains were adopted,
 				// and how many generated presents each layer carried in
 				// this window. Split x4 at production 60 reads
 				// multiplier=4 adopted=3 gen_presented=600/600/600.
-				Console.WriteLn("[LSFG nlayer] multiplier=%u adopted=%zu gen_presented=%u/%u/%u.",
+				DevCon.WriteLn("[LSFG nlayer] multiplier=%u adopted=%zu gen_presented=%u/%u/%u.",
 					s_multiplier, s_gen_swap_chain_count, s_diag_gen_presented[0], s_diag_gen_presented[1],
 					s_diag_gen_presented[2]);
-				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
+				DevCon.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
 					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_enqwait_ns.exchange(0, std::memory_order_relaxed) / 1000000),
@@ -942,13 +975,13 @@ namespace GSLsfg
 				const VKSwapChain::PresentStats ps = VKSwapChain::GetPresentStats();
 				const u64 acq_n = ps.acquire_count - s_prev_acq_count;
 				const double acq_ms = ps.acquire_total_ms - s_prev_acq_total_ms;
-				Console.WriteLn("LSFG acquire: avg=%.2fms n=%llu total=%llums.",
+				DevCon.WriteLn("LSFG acquire: avg=%.2fms n=%llu total=%llums.",
 					acq_n ? acq_ms / static_cast<double>(acq_n) : 0.0,
 					static_cast<unsigned long long>(acq_n),
 					static_cast<unsigned long long>(acq_ms));
 				s_prev_acq_count = ps.acquire_count;
 				s_prev_acq_total_ms = ps.acquire_total_ms;
-				Console.WriteLn("LSFG caller: submit=%llums pwg=%llums acq=%llums fence=%llums.",
+				DevCon.WriteLn("LSFG caller: submit=%llums pwg=%llums acq=%llums fence=%llums.",
 					static_cast<unsigned long long>(s_diag_submit_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_pwg_ns.exchange(0, std::memory_order_relaxed) / 1000000),
 					static_cast<unsigned long long>(s_diag_cacq_ns.exchange(0, std::memory_order_relaxed) / 1000000),
@@ -963,7 +996,7 @@ namespace GSLsfg
 				// SubmitCommandBuffer call (submit above is only the
 				// vkQueueSubmit inside it). Totals are per window, like the
 				// caller line; the maxes and the average are per call.
-				Console.WriteLn("LSFG path: presmax=%.2fms jobavg=%.2fms jobmax=%.2fms jobn=%u "
+				DevCon.WriteLn("LSFG path: presmax=%.2fms jobavg=%.2fms jobmax=%.2fms jobn=%u "
 								"gacq=%llums gacqmax=%.2fms begin=%llums ufg=%llums bacq=%llums rec=%llums submitfn=%llums.",
 					static_cast<double>(s_diag_pres_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 					s_diag_job_count ? static_cast<double>(s_diag_job_ns) / static_cast<double>(s_diag_job_count) / 1e6 : 0.0,
@@ -998,7 +1031,7 @@ namespace GSLsfg
 					const u32 pres_int_n = s_diag_pres_int_n.exchange(0, std::memory_order_relaxed);
 					const u32 gs_acq_n = s_diag_gs_acq_n.exchange(0, std::memory_order_relaxed);
 					const u64 gs_acq_ns = s_diag_gs_acq_ns.exchange(0, std::memory_order_relaxed);
-					Console.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
+					DevCon.WriteLn("LSFG blockdiag: gssub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u "
 									"wsub n=%u lock=%llu/%.1fms call=%llu/%.1fms big=%u recmax=%.1fms submitfnmax=%.1fms "
 									"presn=%u presint=%.2f/%.2f/%.2fms gsacq n=%u avg=%.2fms max=%.1fms bacqmax=%.1fms "
 								"gate n=%u tot=%llums max=%.1fms pdrain n=%u tot=%llums max=%.1fms tmo=%u r1=%u "
@@ -1062,7 +1095,7 @@ namespace GSLsfg
 							static_cast<double>(blocks[i].dur_us) / 1000.0);
 					}
 					line += ".";
-					Console.WriteLn("%s", line.c_str());
+					DevCon.WriteLn("%s", line.c_str());
 				}
 				// Step 3o: the frame period decomposed (see the counter
 				// block for what each segment is). Averages are per
@@ -1074,7 +1107,7 @@ namespace GSLsfg
 					const u32 imghold_n = s_diag_cyc_imghold_n.exchange(0, std::memory_order_relaxed);
 					const u32 fence_n = s_diag_cyc_fence_n.exchange(0, std::memory_order_relaxed);
 					const u32 fage_n = s_diag_cyc_fage_n.exchange(0, std::memory_order_relaxed);
-					Console.WriteLn("LSFG cycle: cb1=%u cb2=%u spinsig=%u def=%u runway avg=%.2fms max=%.1fms n=%u "
+					DevCon.WriteLn("LSFG cycle: cb1=%u cb2=%u spinsig=%u def=%u runway avg=%.2fms max=%.1fms n=%u "
 									"imghold avg=%.2fms max=%.1fms n=%u fence avg=%.2fms max=%.1fms n=%u "
 									"fage avg=%.2fms max=%.1fms n=%u pickup avg=%.2fms max=%.1fms "
 									"jproc=%llums genfence=%llums/%.1fms jend=%llums jenq=%llums.",
@@ -1640,7 +1673,9 @@ namespace GSLsfg
 		// Time the caller's vkAcquireNextImageKHR too (VKSwapChain's present
 		// statistics): the LSFG-side waits measured near zero, so the frame
 		// loop's remaining unmeasured block is the real image's acquire.
-		VKSwapChain::SetPresentStatsEnabled(true);
+		// Diagnostics only (slice 4); NoteFramesDisplayed keeps this in
+		// step with the log level from then on.
+		VKSwapChain::SetPresentStatsEnabled(DiagnosticsEnabled());
 
 		GSDeviceVK* dev = GSDeviceVK::GetInstance();
 		if (!dev)
@@ -2379,6 +2414,8 @@ namespace GSLsfg
 
 	void DiagNoteCallerTimes(double submit_ms, double pwg_ms, double acquire_ms, double fence_ms)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		s_diag_submit_ns.fetch_add(static_cast<u64>(submit_ms * 1e6), std::memory_order_relaxed);
 		s_diag_pwg_ns.fetch_add(static_cast<u64>(pwg_ms * 1e6), std::memory_order_relaxed);
 		s_diag_cacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
@@ -2390,6 +2427,8 @@ namespace GSLsfg
 
 	void DiagNoteBeginPresent(double total_ms, double update_fg_ms, double acquire_ms)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		s_diag_begin_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
 		s_diag_ufg_ns.fetch_add(static_cast<u64>(update_fg_ms * 1e6), std::memory_order_relaxed);
 		s_diag_bacq_ns.fetch_add(static_cast<u64>(acquire_ms * 1e6), std::memory_order_relaxed);
@@ -2398,6 +2437,8 @@ namespace GSLsfg
 
 	void DiagNoteSubmitPresent(double record_ms, double total_ms)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		s_diag_rec_ns.fetch_add(static_cast<u64>(record_ms * 1e6), std::memory_order_relaxed);
 		s_diag_submitfn_ns.fetch_add(static_cast<u64>(total_ms * 1e6), std::memory_order_relaxed);
 		// Step 3k: maxima beside the totals, so the recording interval
@@ -2414,6 +2455,13 @@ namespace GSLsfg
 	{
 		const u64 lock_ns = static_cast<u64>(lock_ms * 1e6);
 		const u64 call_ns = static_cast<u64>(call_ms * 1e6);
+		if (!DiagnosticsEnabled())
+		{
+			// The one count the always-on anomaly summary needs.
+			if (call_ns > 50ull * 1000 * 1000)
+				s_diag_gs_call_big.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		const u64 now_ns = DiagNowNs();
 		DiagEpochNs(now_ns);
 		s_diag_gs_lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
@@ -2447,6 +2495,8 @@ namespace GSLsfg
 	// Step 3o: see GSLsfg.h.
 	void DiagNotePresentSubmitShape(u32 command_buffer_count, u32 signal_semaphore_count)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		if (command_buffer_count >= 2)
 			s_diag_cyc_cb2_n.fetch_add(1, std::memory_order_relaxed);
 		else
@@ -2458,6 +2508,8 @@ namespace GSLsfg
 	// Step 3o: see GSLsfg.h.
 	void DiagNoteFenceWait(double wait_ms, double age_ms)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		const u64 wait_ns = static_cast<u64>(wait_ms * 1e6);
 		s_diag_cyc_fence_ns.fetch_add(wait_ns, std::memory_order_relaxed);
 		DiagUpdateMax(s_diag_cyc_fence_max_ns, wait_ns);
@@ -2474,11 +2526,15 @@ namespace GSLsfg
 	// Step 3o: see GSLsfg.h.
 	void DiagNoteImageAcquired()
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		s_diag_cyc_acq_ns.store(DiagNowNs(), std::memory_order_relaxed);
 	}
 
 	void DiagNoteGsAcquire(double acquire_ms)
 	{
+		if (!DiagnosticsEnabled())
+			return;
 		const u64 acq_ns = static_cast<u64>(acquire_ms * 1e6);
 		s_diag_gs_acq_ns.fetch_add(acq_ns, std::memory_order_relaxed);
 		DiagUpdateMax(s_diag_gs_acq_max_ns, acq_ns);
@@ -3438,7 +3494,7 @@ namespace GSLsfg
 				if (gen_layer_index >= 0)
 					NoteGenPresented(static_cast<unsigned>(gen_layer_index));
 			}
-			// N-layer slice 2 measurement (slice 4 cleans up).
+			// N-layer slice 2 measurement for the [LSFG nlayer] dev line.
 			if (gen_layer_index >= 0)
 				s_diag_gen_presented[static_cast<size_t>(gen_layer_index)]++;
 			presented_generated++;

@@ -95,9 +95,9 @@ void NoteGenFramePresented(unsigned index) {
 // Generated views by layer index, created on demand up to the
 // highest index requested (index 0 at x2, up to 2 at x4).
 @property (nonatomic, strong) NSMutableArray<ARMSX2GenView *> *armsx2GenViews;
-// Step 3z toggle counters (main thread only), logged and reset every
-// ~1200 enabled ticks so the session log shows the toggle actually
-// alternating at refresh cadence without flooding it.
+// Step 3z toggle counters (main thread only), dev-logged and reset
+// every ~1200 enabled ticks so a verbose session log shows the toggle
+// actually alternating at refresh cadence without flooding it.
 @property (nonatomic) NSUInteger armsx2GenToggleTicks;
 @property (nonatomic) NSUInteger armsx2GenToggleChanges;
 @property (nonatomic) NSUInteger armsx2GenToggleStaleTicks;
@@ -271,8 +271,9 @@ void NoteGenFramePresented(unsigned index) {
             self.armsx2GenToggleStaleTicks++;
         }
         if (self.armsx2GenToggleTicks >= 1200) {
-            // Diagnostic only; slice 4 trims the LSFG logging.
-            Console.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu multiplier=%u "
+            // Diagnostic only: dev log (Verbose Logging), like the
+            // rest of the LSFG periodic diagnostics since slice 4.
+            DevCon.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu multiplier=%u "
                             "visible=%lu/%lu/%lu changes=%lu stale=%lu",
                             (unsigned long)self.armsx2GenToggleTicks,
                             layerCount + 1,

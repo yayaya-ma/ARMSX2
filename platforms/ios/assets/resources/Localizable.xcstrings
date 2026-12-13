@@ -18269,6 +18269,17 @@
         }
       }
     },
+    "Multiplier guide: ×2 for games running at 60 fps (120 fps display), ×3 for 40 fps, ×4 for 30 fps. Higher multipliers add input latency and can look worse if the game already runs faster." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "倍率の目安：60fpsのゲームは×2（表示120fps）、40fpsは×3、30fpsは×4。倍率を上げすぎると入力遅延が増え、速いゲームではかえって見た目が悪くなります。"
+          }
+        }
+      }
+    },
     "Multitap" : {
       "extractionState" : "manual",
       "localizations" : {

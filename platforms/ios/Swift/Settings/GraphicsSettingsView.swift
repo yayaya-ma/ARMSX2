@@ -186,6 +186,9 @@ struct GraphicsSettingsView: View {
                         Text("×3").tag(3)
                         Text("×4").tag(4)
                     }
+                    Text(settings.localized("Multiplier guide: ×2 for games running at 60 fps (120 fps display), ×3 for 40 fps, ×4 for 30 fps. Higher multipliers add input latency and can look worse if the game already runs faster."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Toggle(settings.localized("Performance Mode"), isOn: $settings.lsfgPerformance)
                     Toggle(settings.localized("Use FP16 Shaders"), isOn: $settings.lsfgFp16)
                     NumberRow(.lsfgFlowScale, value: $settings.lsfgFlowScale, settings: settings)

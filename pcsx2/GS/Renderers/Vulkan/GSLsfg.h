@@ -77,6 +77,18 @@ namespace GSLsfg
 	/// 0 before the first window closes and after Shutdown.
 	float GetDisplayFPS();
 
+	/// N-layer slice 4 (diagnostics cleanup): whether the detailed
+	/// present-path diagnostics are on. They follow the ordinary log
+	/// level — on exactly when dev log messages are (Verbose Logging),
+	/// off in normal play, where the ten-second diag lines would
+	/// otherwise flood the log and the per-frame counters are pure
+	/// overhead. The always-on minimum stays regardless: adoption /
+	/// fallback at Initialize, device-loss and shader failures, and a
+	/// one-line anomaly summary for any window that saw a >50 ms
+	/// block, a presenter-drain timeout or a failed generated-frame
+	/// acquire. Cheap enough to ask per DiagNote call.
+	bool DiagnosticsEnabled();
+
 	/// Record what the renderer that just came up can do. Called once from GSDeviceVK::Create so
 	/// the frontend can answer "is this supported" without a device, and so the verdict survives
 	/// into the settings screen after the game stops. `gpu_supported` is true for an Adreno 7xx or
@@ -370,7 +382,8 @@ namespace GSLsfg
 		bool frame_has_new_content);
 
 	/// Accumulates caller-side frame timings (milliseconds per call) into the
-	/// LSFG diag window: the render submit, PresentWithGeneration (since
+	/// LSFG diag window (a no-op while DiagnosticsEnabled() is false, like
+	/// every DiagNote below): the render submit, PresentWithGeneration (since
 	/// step 3c: the depth-1 gate plus the post — the generation itself runs
 	/// on the worker and is not in this number), the swap chain acquire that
 	/// follows it, and command-buffer fence waits. Reported by the

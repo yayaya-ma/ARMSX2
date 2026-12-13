@@ -3812,12 +3812,26 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 	// Step 3w: the generated-frame chains follow the same resize, under
 	// the same presenter drain above. A failed resize drops that chain;
 	// the next UpdateFrameGeneration recreates it or falls back.
-	for (auto& gen_chain : m_gen_swap_chains)
+	// N-layer slice 4 (robustness audit): dropping a chain GSLsfg has
+	// adopted leaves its adopted-chain pointers dangling, and the
+	// OUT_OF_DATE recovery calls this mid-present, before this frame's
+	// PresentWithGeneration would dereference them. Shut frame
+	// generation down first when a drop is coming; it re-initialises
+	// on the next frame.
 	{
-		if (gen_chain && !gen_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+		bool dropping_gen_chain = false;
+		for (auto& gen_chain : m_gen_swap_chains)
 		{
-			Console.Error("[LSFG step3w] failed to resize a generated-frame swap chain; dropping it.");
-			gen_chain.reset();
+			if (gen_chain && !gen_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+			{
+				Console.Error("[LSFG step3w] failed to resize a generated-frame swap chain; dropping it.");
+				if (!dropping_gen_chain)
+				{
+					dropping_gen_chain = true;
+					GSLsfg::Shutdown();
+				}
+				gen_chain.reset();
+			}
 		}
 	}
 
@@ -4355,6 +4369,34 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 				DestroySurface();
 				ExecuteCommandBuffer(false);
 				return PresentResult::FrameSkipped;
+			}
+
+			// N-layer slice 4 (robustness audit): the main chain now
+			// presents through a freshly acquired window, but the
+			// generated-frame chains still hold surfaces made for the
+			// old one. EnsureGenSwapChain only re-checks geometry, so
+			// a same-size window change would keep presenting
+			// generated frames into an orphaned layer while the
+			// display toggle flips the new window's generated views —
+			// black slots instead of generated frames. Shut frame
+			// generation down (draining the worker and presenter,
+			// whose queued jobs carry the chains' handles, and
+			// clearing GSLsfg's adopted-chain pointers before they
+			// dangle into this frame's present), drop the generated
+			// chains, and let the next UpdateFrameGeneration bring
+			// everything back up against the new window or fall back
+			// to the single chain.
+			{
+				bool any_gen_chain = false;
+				for (const auto& gen_chain : m_gen_swap_chains)
+					any_gen_chain = any_gen_chain || gen_chain != nullptr;
+				if (any_gen_chain)
+				{
+					GSLsfg::Shutdown();
+					WaitForGPUIdle();
+					for (auto& gen_chain : m_gen_swap_chains)
+						gen_chain.reset();
+				}
 			}
 
 			res = m_swap_chain->AcquireNextImage();
