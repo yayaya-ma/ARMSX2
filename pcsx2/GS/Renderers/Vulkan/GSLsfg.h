@@ -203,12 +203,27 @@ namespace GSLsfg
 	/// still outstanding (the pacing one), job wait unchanged;
 	/// on device (Build #58) the ~1 s blocks returned (wsub
 	/// big=10 per window) and production collapsed to ~6 fps,
-	/// so the relaxation was reverted. The strict
-	/// empty-and-not-busy predicate is mandatory here as on
-	/// the decline-path DrainPresenter and
-	/// DrainPresenterForSwapChainTeardown; the full accounting
-	/// is at the definition, and the blockdiag pdrain r1 field
-	/// (passes that used the relaxation) must now read 0.
+	/// so the relaxation was reverted. On a single shared pool
+	/// the strict empty-and-not-busy predicate is mandatory
+	/// here as on the decline-path DrainPresenter and
+	/// DrainPresenterForSwapChainTeardown.
+	///
+	/// Step 3w split generated presents onto a second layer
+	/// with its own drawable pool (Build #62: production
+	/// ~50-53 fps, period ~19-20 ms, big=0), leaving this
+	/// gate's wait for both paced presents to issue
+	/// (pdrain ~17 ms/frame) as the period floor. Step 3x
+	/// therefore retries the one-outstanding relaxation in
+	/// this gate only, and only while the two-layer split is
+	/// in effect (second chain accepted, x2, geometry
+	/// matching): each pool then carries one present per
+	/// frame plus the displayed drawable, one drawable of
+	/// slack per layer, where the single chain had zero. The
+	/// job wait is unchanged and the decline/teardown drains
+	/// stay strict unconditionally. The full accounting is at
+	/// the definition; the blockdiag pdrain r1 field counts
+	/// passes that used the relaxation and must read 0
+	/// whenever the split is not in effect.
 	void WaitForPendingJobBeforeSubmit();
 
 	/// Step 3r: the GS thread's present submission, handed to frame

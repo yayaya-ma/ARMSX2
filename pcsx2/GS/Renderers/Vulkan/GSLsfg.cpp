@@ -610,9 +610,15 @@ namespace GSLsfg
 		// the acquire. The relaxation failed on device (Build
 		// #58: ~1 s blocks back, wsub big=10 per window,
 		// production ~6 fps) and was reverted to the strict
-		// empty-and-not-busy predicate, so nothing increments
-		// this any more; the field stays in the blockdiag line
-		// as a regression signature — r1 must read 0.
+		// empty-and-not-busy predicate. Step 3x revives the
+		// counter for the same relaxation under the step 3w
+		// two-layer split, where each pool carries one present
+		// per frame instead of two and the accounting differs
+		// (see WaitForPendingJobBeforeSubmit): r1 ~= pdrain n
+		// with pdrain tot ~= 0 is the signature that the gate
+		// passes early every frame. Outside the two-layer
+		// configuration the predicate stays strict and r1 must
+		// read 0.
 		std::atomic<u32> s_diag_pdrain_r1_n{0};
 		// Step 3t: presenter pacing waits (PresenterLoop holding a
 		// present back to the 120 Hz grid): how often it slept and
@@ -1835,10 +1841,16 @@ namespace GSLsfg
 	// period did not move, so step 3u took that relaxation as
 	// its own step — and it failed on device (Build #58: the
 	// ~1 s blocks returned, wsub big=10 per window, production
-	// ~6 fps), so the strict predicate is restored and the
-	// accounting is recorded at WaitForPendingJobBeforeSubmit.
-	// The strict pdrain is mandatory: pacing's saving cannot
-	// be collected by letting the gate pass early.
+	// ~6 fps), so the strict predicate was restored. Step 3w
+	// then split generated presents onto a second layer/pool
+	// (Build #62: period ~19-20 ms, wsub call ~1.2 ms/frame,
+	// big=0), leaving this pacing hold — waited out by the
+	// strict pdrain at ~17 ms/frame — as the frame cycle's
+	// floor. Step 3x therefore retries the one-outstanding
+	// relaxation, but only while the two-layer split is in
+	// effect; the accounting is recorded at
+	// WaitForPendingJobBeforeSubmit. On a single shared pool
+	// the strict pdrain remains mandatory.
 	//
 	// 8.0 ms rather than the exact 8.33 ms refresh: the frontend
 	// pins its display link to 120 Hz and no refresh interval is
@@ -1878,11 +1890,13 @@ namespace GSLsfg
 			// Step 3t: hold this present to the pacing grid (see
 			// PRESENTER_PACE_INTERVAL_NS). Busy stays set across the
 			// sleep, so pdrain and the teardown drains see the
-			// present as outstanding until it is actually issued —
-			// their predicates and meaning are unchanged. (Step 3u
-			// briefly let the gate pass with this pacing present
-			// still outstanding; Build #58 brought the ~1 s blocks
-			// back, so the gate predicate is strict again.)
+			// present as outstanding until it is actually issued.
+			// (Step 3u briefly let the gate pass with this pacing
+			// present still outstanding on the single shared pool;
+			// Build #58 brought the ~1 s blocks back. Step 3x
+			// allows it again only under the step 3w two-layer
+			// split; the decline and teardown drains stay strict
+			// either way.)
 			if (!stopping && s_presenter_last_issue_ns != 0)
 			{
 				const u64 earliest_ns = s_presenter_last_issue_ns + PRESENTER_PACE_INTERVAL_NS;
@@ -2437,10 +2451,82 @@ namespace GSLsfg
 	// merged submit run while a present is still outstanding
 	// reopens the circular wait step 3m's drain closed, even
 	// with the worker idle. The strict empty-and-not-busy
-	// predicate is therefore restored and is mandatory, here
-	// as on the decline and teardown drains; the blockdiag
-	// pdrain r1 field (passes that used the relaxation) stays
-	// as a regression signature and must read 0.
+	// predicate was therefore restored; on a single shared
+	// pool it is mandatory, here as on the decline and
+	// teardown drains.
+	//
+	// Step 3w changed the pool accounting underneath this
+	// gate: generated presents go through a second layer with
+	// its own three-drawable pool, so each pool carries one
+	// present per frame plus the displayed drawable — two
+	// holders against a pool of three, one drawable of slack
+	// per layer, where the single chain had two presents per
+	// frame plus the displayed one and zero slack. On device
+	// (Build #62) production rose to ~50-53 fps (period
+	// ~19-20 ms, wsub call ~1.2 ms/frame, big=0) and the
+	// remaining serial cost is this gate waiting out the
+	// pacing grid: pdrain ~17 ms/frame, pace ~17 ms/frame,
+	// job wait only ~1.5 ms/frame. Two paced presents per
+	// frame at an 8.0 ms grid are the period floor while the
+	// gate waits for both to issue.
+	//
+	// Step 3x (two-layer slice d) therefore retries step
+	// 3u's minimal relaxation — this gate only, job wait
+	// unchanged, pass with at most one present outstanding —
+	// but ONLY while the two-layer split is actually in
+	// effect (second chain accepted, x2, geometry matching,
+	// the same conditions the job uses to pick its
+	// destination chain). The single-chain fallback keeps
+	// the strict predicate, because that is exactly the
+	// zero-slack accounting step 3u died on. The decline
+	// DrainPresenter and the teardown drain keep the strict
+	// predicate unconditionally, so no decline present can
+	// overtake a queued one and no chain is destroyed with
+	// a present outstanding.
+	//
+	// Holder accounting with one present outstanding,
+	// whichever chain it belongs to: that chain holds the
+	// displayed drawable, the outstanding present's drawable
+	// and the image this frame is about to acquire/submit —
+	// three, the pool size, never more; the other chain
+	// holds displayed plus its new image — two. The
+	// outstanding present issues within one pacing interval
+	// (<= 8.0 ms) while the GS thread records this frame, so
+	// by submit time its drawable is back in circulation
+	// with the per-layer slack step 3w bought. What step 3u
+	// lacked was that slack: both presents and the displayed
+	// drawable shared one pool, the next frame needed two
+	// more images from the same pool, and the compositor/
+	// MoltenVK evidently retains one drawable beyond the
+	// naive count, so the submit vended into the 1 s
+	// nextDrawable timeout. Here each pool is asked for one
+	// image per frame and the extra retention fits in the
+	// slack.
+	//
+	// Boundedness and order: the gate passes with at most
+	// one outstanding, the depth-1 job it precedes enqueues
+	// at most two presents (generated, then real), so at
+	// most three are ever outstanding and the next gate
+	// re-imposes the bound — the queue cannot grow without
+	// limit, and the EnqueuePresent bound of eight is never
+	// approached. Presents still issue strictly in enqueue
+	// order from the single presenter thread; passing the
+	// gate early only overlaps GS recording/acquire with the
+	// pacing hold, it does not reorder issue. The worker is
+	// idle at the gate (job wait first, unchanged), so the
+	// step 3n concurrency — worker copies/presents racing
+	// the GS acquire — is not reopened; the only concurrent
+	// operation is one vkQueuePresentKHR of an
+	// already-submitted image, on whichever chain, while the
+	// GS thread acquires on the main chain.
+	//
+	// The blockdiag pdrain r1 field counts passes that used
+	// the relaxation (exactly one outstanding at the pass);
+	// r1 ~= pdrain n with pdrain tot ~= 0 is the signature
+	// that the gate passes early every frame. If big blocks
+	// or a crash return, the relaxation comes back out and
+	// the next lever is shortening the pacing interval
+	// instead.
 	void WaitForPendingJobBeforeSubmit()
 	{
 		const u64 gate_entry_ns = DiagNowNs();
@@ -2460,20 +2546,33 @@ namespace GSLsfg
 		s_diag_gate_n.fetch_add(1, std::memory_order_relaxed);
 
 		const u64 pdrain_start = DiagNowNs();
+		// Step 3x: one outstanding present may pass, but only
+		// under the two-layer split (see the accounting above).
+		// The conditions mirror the job's destination-chain
+		// choice, so a geometry-mismatched second chain — where
+		// generated presents fall back to the shared pool —
+		// keeps the strict predicate step 3u proved mandatory
+		// there.
+		const bool two_layer = s_gen_swap_chain && s_multiplier == 2 &&
+			s_gen_swap_chain->GetImageWidth() == s_extent.width &&
+			s_gen_swap_chain->GetImageHeight() == s_extent.height;
+		const size_t outstanding_limit = two_layer ? 1 : 0;
 		bool drained;
+		size_t outstanding_at_pass = 0;
 		{
 			std::unique_lock lock(s_presenter_mutex);
-			// Strict predicate, restored after step 3u (see the
-			// accounting above): the queue must be empty and the
-			// presenter not busy — no present outstanding when
-			// the GS thread proceeds to the acquire.
 			drained = s_presenter_drained_cv.wait_for(lock, std::chrono::milliseconds(100),
-				[] { return s_presenter_queue.empty() && !s_presenter_busy; });
+				[outstanding_limit] {
+					return s_presenter_queue.size() + (s_presenter_busy ? 1 : 0) <= outstanding_limit;
+				});
+			outstanding_at_pass = s_presenter_queue.size() + (s_presenter_busy ? 1 : 0);
 		}
 		const u64 pdrain_ns = DiagNowNs() - pdrain_start;
 		s_diag_pdrain_ns.fetch_add(pdrain_ns, std::memory_order_relaxed);
 		DiagUpdateMax(s_diag_pdrain_max_ns, pdrain_ns);
 		s_diag_pdrain_n.fetch_add(1, std::memory_order_relaxed);
+		if (drained && outstanding_at_pass == 1)
+			s_diag_pdrain_r1_n.fetch_add(1, std::memory_order_relaxed);
 		if (!drained)
 			s_diag_pdrain_tmo.fetch_add(1, std::memory_order_relaxed);
 		DiagNoteBlockEvent(11, pdrain_ns, pdrain_start + pdrain_ns);
