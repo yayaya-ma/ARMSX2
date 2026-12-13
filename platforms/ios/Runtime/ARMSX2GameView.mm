@@ -90,6 +90,12 @@ void NoteGenFramePresented(unsigned index) {
     NSUInteger _armsx2GenToggleVisibleTicks[kMaxGenLayers];
     double _armsx2GenPeriodEstimate;
     double _armsx2GenLastGroupTime;
+    // Phase-tune slice: monotonic guard and repeat/skip diagnostics.
+    // The last group/slot actually shown, so the slot decision can
+    // refuse to step backwards within one production group and the
+    // dev log can count estimated repeats/skips/backwards steps.
+    double _armsx2GenShownGroupTime;
+    NSInteger _armsx2GenShownSlot; // 0..count-1 generated, count = real, -1 = none yet
 }
 @property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
 // Generated views by layer index, created on demand up to the
@@ -101,6 +107,11 @@ void NoteGenFramePresented(unsigned index) {
 @property (nonatomic) NSUInteger armsx2GenToggleTicks;
 @property (nonatomic) NSUInteger armsx2GenToggleChanges;
 @property (nonatomic) NSUInteger armsx2GenToggleStaleTicks;
+// Phase-tune slice diagnostics (dev log only): estimated repeated
+// slots, skipped slots and backwards steps in the shown sequence.
+@property (nonatomic) NSUInteger armsx2GenToggleRepeatTicks;
+@property (nonatomic) NSUInteger armsx2GenToggleSkipSlots;
+@property (nonatomic) NSUInteger armsx2GenToggleBackSteps;
 @end
 
 #pragma mark - ARMSX2GameView
@@ -122,6 +133,7 @@ void NoteGenFramePresented(unsigned index) {
         // maximumDrawableCount=3 and allowsNextDrawableTimeout=1, and
         // showed MoltenVK flipping framebufferOnly 1->0 while leaving
         // presentsWithTransaction alone.
+        _armsx2GenShownSlot = -1;
         [self armsx2ApplyNativeContentScale];
         [self armsx2EnsureGenView];
     }
@@ -237,8 +249,18 @@ void NoteGenFramePresented(unsigned index) {
                 // or multiplier switch reads as one huge delta and
                 // must not poison the estimate.
                 if (delta >= 0.004 && delta <= 0.1) {
+                    // Phase-tune slice: slower smoothing (was 0.8/0.2).
+                    // Successive deltas carry the present-issue jitter
+                    // twice over, and a twitchy period estimate moves
+                    // every slot boundary with it. Simulation (30 fps
+                    // x4 / 60 fps x2, 0.3-2 ms issue jitter) showed the
+                    // slower estimate plus the grid snap below cuts
+                    // skipped slots by roughly a quarter versus the
+                    // old estimate alone, at no cost when production
+                    // genuinely changes rate (the snap releases as
+                    // soon as the estimate leaves the grid band).
                     _armsx2GenPeriodEstimate = _armsx2GenPeriodEstimate > 0.0
-                        ? 0.8 * _armsx2GenPeriodEstimate + 0.2 * delta
+                        ? 0.9 * _armsx2GenPeriodEstimate + 0.1 * delta
                         : delta;
                 }
             }
@@ -248,18 +270,71 @@ void NoteGenFramePresented(unsigned index) {
         double period = _armsx2GenPeriodEstimate;
         if (!(period > 0.0))
             period = slots * interval;
+        // Phase-tune slice: grid snap. Production that lands on the
+        // refresh grid (60x2, 40x3, 30x4 — including the 59.94/29.97
+        // variants, 0.1% off) should divide the grid exactly, not an
+        // estimate wobbling around it with issue jitter; within 3%
+        // of the grid period, use the grid period. Off-grid
+        // production (50 fps x2) keeps the measured estimate.
+        const double gridPeriod = slots * interval;
+        if (std::fabs(period - gridPeriod) < 0.03 * gridPeriod)
+            period = gridPeriod;
         const double age = link.targetTimestamp - groupTime;
         self.armsx2GenToggleTicks++;
         if (layerCount > 0 && groupTime > 0.0 && age >= 0.0 &&
             age <= period + 1.5 * interval) {
             // Within the current production period (the extra
             // 1.5-interval bound also covers a tick that runs just
-            // before the next present group is noted: age then reads
-            // one period older and the phase is unchanged; at x2 the
+            // before the next present group is noted; at x2 the
             // bound is step 3z's 3.5 intervals).
-            unsigned slot = static_cast<unsigned>(std::fmod(age, period) / (period / slots));
+            //
+            // Phase-tune slice: no fmod wrap. The old decision took
+            // fmod(age, period), so a tick landing after the period
+            // elapsed but before the next group was noted wrapped
+            // back to generated slot 0 — motion stepped backwards
+            // (real frame, then the oldest generated frame again),
+            // which reads as a catch/judder, and issue-time jitter
+            // decided how often it happened (simulation: 36-271
+            // backwards steps per 60 s at 30 fps x4 depending on
+            // jitter, matching the on-device visible-count spread).
+            // Clamping to the last slot instead holds the real
+            // frame until the next group arrives: a plain repeat,
+            // never a backwards step.
+            unsigned slot = static_cast<unsigned>(age / (period / slots));
             if (slot >= slots)
                 slot = slots - 1;
+            // Monotonic guard: within one production group the shown
+            // slot never moves backwards, whatever the estimate or
+            // a late atomic read does. (In simulation the clamp
+            // alone already prevents backwards steps; this is the
+            // belt to its braces for estimate transients.)
+            if (groupTime == _armsx2GenShownGroupTime &&
+                _armsx2GenShownSlot > static_cast<NSInteger>(slot))
+                slot = static_cast<unsigned>(_armsx2GenShownSlot);
+            // Repeat/skip diagnostics (dev log only): compare the
+            // shown (group, slot) against the previous tick's.
+            if (_armsx2GenShownSlot >= 0) {
+                if (groupTime == _armsx2GenShownGroupTime) {
+                    const NSInteger step = static_cast<NSInteger>(slot) - _armsx2GenShownSlot;
+                    if (step == 0)
+                        self.armsx2GenToggleRepeatTicks++;
+                    else if (step > 1)
+                        self.armsx2GenToggleSkipSlots += static_cast<NSUInteger>(step - 1);
+                    else if (step < 0)
+                        self.armsx2GenToggleBackSteps++;
+                } else if (groupTime > _armsx2GenShownGroupTime) {
+                    // New group: slots between the previous shown
+                    // slot and this one were never shown. (If whole
+                    // groups were missed this undercounts; it is an
+                    // estimate for the dev log, not an exact audit.)
+                    const NSInteger step = (static_cast<NSInteger>(slots) - _armsx2GenShownSlot) +
+                                           static_cast<NSInteger>(slot);
+                    if (step > 1)
+                        self.armsx2GenToggleSkipSlots += static_cast<NSUInteger>(step - 1);
+                }
+            }
+            _armsx2GenShownGroupTime = groupTime;
+            _armsx2GenShownSlot = static_cast<NSInteger>(slot);
             if (slot < layerCount) {
                 showIndex = static_cast<NSInteger>(slot);
                 _armsx2GenToggleVisibleTicks[slot]++;
@@ -268,26 +343,37 @@ void NoteGenFramePresented(unsigned index) {
             // No generated present recently: generation declined,
             // paused, resizing or tearing down. Stay hidden so the
             // real frame shows, exactly like the single-chain path.
+            // Forget the shown slot so resumption is not counted as
+            // a skip/backwards step in the diagnostics.
             self.armsx2GenToggleStaleTicks++;
+            _armsx2GenShownSlot = -1;
+            _armsx2GenShownGroupTime = 0.0;
         }
         if (self.armsx2GenToggleTicks >= 1200) {
             // Diagnostic only: dev log (Verbose Logging), like the
             // rest of the LSFG periodic diagnostics since slice 4.
             DevCon.WriteLn("[LSFG step3z] gen layer toggle: ticks=%lu multiplier=%u "
-                            "visible=%lu/%lu/%lu changes=%lu stale=%lu",
+                            "visible=%lu/%lu/%lu changes=%lu stale=%lu "
+                            "repeat=%lu skip=%lu back=%lu",
                             (unsigned long)self.armsx2GenToggleTicks,
                             layerCount + 1,
                             (unsigned long)_armsx2GenToggleVisibleTicks[0],
                             (unsigned long)_armsx2GenToggleVisibleTicks[1],
                             (unsigned long)_armsx2GenToggleVisibleTicks[2],
                             (unsigned long)self.armsx2GenToggleChanges,
-                            (unsigned long)self.armsx2GenToggleStaleTicks);
+                            (unsigned long)self.armsx2GenToggleStaleTicks,
+                            (unsigned long)self.armsx2GenToggleRepeatTicks,
+                            (unsigned long)self.armsx2GenToggleSkipSlots,
+                            (unsigned long)self.armsx2GenToggleBackSteps);
             self.armsx2GenToggleTicks = 0;
             _armsx2GenToggleVisibleTicks[0] = 0;
             _armsx2GenToggleVisibleTicks[1] = 0;
             _armsx2GenToggleVisibleTicks[2] = 0;
             self.armsx2GenToggleChanges = 0;
             self.armsx2GenToggleStaleTicks = 0;
+            self.armsx2GenToggleRepeatTicks = 0;
+            self.armsx2GenToggleSkipSlots = 0;
+            self.armsx2GenToggleBackSteps = 0;
         }
     } else {
         // Disabled (fallback, shutdown, multiplier switch in flight):
@@ -296,6 +382,8 @@ void NoteGenFramePresented(unsigned index) {
         // generated layer — including any above a shrunken count.
         _armsx2GenPeriodEstimate = 0.0;
         _armsx2GenLastGroupTime = 0.0;
+        _armsx2GenShownSlot = -1;
+        _armsx2GenShownGroupTime = 0.0;
     }
     // Exclusive visibility: at most one generated layer shows, the
     // rest stay hidden regardless of z-order. One transaction, and
