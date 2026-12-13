@@ -3755,11 +3755,18 @@ bool GSDeviceVK::UpdateWindow()
 	}
 
 	m_window_info = m_swap_chain->GetWindowInfo();
-	// Step 3w: bring the generated-frame chain up with the main one
+	// Step 3w: bring the generated-frame chains up with the main one
 	// when frame generation is already enabled; UpdateFrameGeneration
 	// covers the enabled-later case. Failure only loses the split.
-	if (GSConfig.LsfgEnabled && GSConfig.LsfgMultiplier == 2)
-		EnsureGenSwapChain();
+	// N-layer slice 2: multiplier - 1 chains, matching
+	// UpdateFrameGeneration.
+	if (GSConfig.LsfgEnabled)
+	{
+		const size_t wanted_gen_chains =
+			std::min<size_t>(std::max<u32>(GSConfig.LsfgMultiplier, 2u) - 1u, MAX_GEN_SWAP_CHAINS);
+		for (size_t i = 0; i < wanted_gen_chains; i++)
+			EnsureGenSwapChain(static_cast<unsigned>(i));
+	}
 	RenderBlankFrame();
 	InvalidateCachedState();
 	SetInitialState(m_current_command_buffer);
@@ -3977,24 +3984,23 @@ void GSDeviceVK::UpdateFrameGeneration()
 			return;
 	}
 
-	// Step 3w: the split is x2-only (x3/x4 generated demand would
-	// exceed the second pool), so above x2 the chain is simply not
-	// handed over and generated frames stay on the main chain. It is
-	// kept allocated across multiplier changes to avoid recreate
-	// churn; Initialize treats the pointer change as a configuration
-	// change either way.
-	// N-layer slice 1: only layer 0 is ensured and handed over, and
-	// only at x2, exactly as before. A later slice ensures
-	// multiplier - 1 chains here and passes them all.
-	size_t gen_chain_count = 0;
+	// Step 3w / N-layer slice 2: ensure multiplier - 1 generated
+	// chains (one per generated frame) and hand them all over;
+	// Initialize adopts them all-or-nothing. Chains beyond the
+	// current multiplier are kept allocated across multiplier
+	// changes to avoid recreate churn and simply not handed over;
+	// Initialize treats the pointer/count change as a
+	// configuration change either way. Ensure failures leave null
+	// entries, which Initialize reads as no split.
+	const size_t wanted_gen_chains =
+		std::min<size_t>(std::max<u32>(GSConfig.LsfgMultiplier, 2u) - 1u, MAX_GEN_SWAP_CHAINS);
 	std::array<VKSwapChain*, MAX_GEN_SWAP_CHAINS> gen_chains = {};
-	if (GSConfig.LsfgMultiplier == 2)
+	for (size_t i = 0; i < wanted_gen_chains; i++)
 	{
-		EnsureGenSwapChain(0);
-		gen_chains[0] = m_gen_swap_chains[0].get();
-		gen_chain_count = 1;
+		EnsureGenSwapChain(static_cast<unsigned>(i));
+		gen_chains[i] = m_gen_swap_chains[i].get();
 	}
-	GSLsfg::Initialize(m_swap_chain.get(), gen_chains.data(), gen_chain_count, GSConfig.LsfgMultiplier);
+	GSLsfg::Initialize(m_swap_chain.get(), gen_chains.data(), wanted_gen_chains, GSConfig.LsfgMultiplier);
 }
 
 bool GSDeviceVK::EnsureGenSwapChain(unsigned index)

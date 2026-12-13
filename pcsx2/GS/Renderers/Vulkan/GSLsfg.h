@@ -123,17 +123,18 @@ namespace GSLsfg
 	/// generated frames are acquired from, copied into and presented
 	/// through, while real frames keep using swap_chain.
 	///
-	/// N-layer slice 1: gen_swap_chains is the array of generated
+	/// N-layer slice 2: gen_swap_chains is the array of generated
 	/// chains by layer index (gen_chain_count entries, at most
-	/// MAX_GEN_LAYERS). Adoption still requires multiplier 2 with
-	/// exactly the layer-0 chain usable (geometry and format matching
-	/// swap_chain's, an image to spare); anything else — including
-	/// x3/x4, whose extra chains are not created yet — falls back to
-	/// presenting generated frames through swap_chain exactly as
-	/// before. A later slice adopts multiplier - 1 chains and routes
-	/// generated frame i to chain i. The caller owns all chains and
-	/// must drain the presenter (DrainPresenterForSwapChainTeardown)
-	/// before destroying any of them, as for the main chain alone.
+	/// MAX_GEN_LAYERS). Adoption is all-or-nothing: multiplier - 1
+	/// chains, each with geometry and format matching swap_chain's
+	/// and an image to spare, and generated frame i is then routed
+	/// to chain i. Anything else falls back to presenting generated
+	/// frames through swap_chain exactly as before the split. The
+	/// display toggle still runs at x2 only (slice 3 generalises
+	/// it), so above x2 the generated layers stay hidden. The
+	/// caller owns all chains and must drain the presenter
+	/// (DrainPresenterForSwapChainTeardown) before destroying any
+	/// of them, as for the main chain alone.
 	bool Initialize(VKSwapChain* swap_chain, VKSwapChain* const* gen_swap_chains, size_t gen_chain_count,
 		u32 multiplier);
 

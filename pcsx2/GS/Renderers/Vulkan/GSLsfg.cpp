@@ -340,9 +340,10 @@ namespace GSLsfg
 		// through Initialize again — a changed pointer is a changed
 		// configuration there, never a silent swap under a running job.
 		// N-layer slice 1: an array by generated-layer index plus the
-		// adopted count. Only index 0 is ever adopted so far (x2, count
-		// 1); x3/x4 adopt none and keep the single-chain path until a
-		// later slice creates and routes to the extra chains.
+		// adopted count. Slice 2 adopts multiplier - 1 chains (one
+		// per generated frame, in display order) at any multiplier;
+		// adoption is all-or-nothing — a partial set is never stored,
+		// so count is either multiplier - 1 or 0.
 		std::array<VKSwapChain*, MAX_GEN_LAYERS> s_gen_swap_chains = {};
 		size_t s_gen_swap_chain_count = 0;
 
@@ -358,6 +359,26 @@ namespace GSLsfg
 		VkExtent2D s_extent = {};
 		VkFormat s_format = VK_FORMAT_UNDEFINED;
 		VkDevice s_vk_device = VK_NULL_HANDLE;
+
+		// N-layer slice 2: is the layer split in effect right now?
+		// Adoption (Initialize) already required multiplier - 1 chains
+		// with matching geometry and format; the geometry is re-checked
+		// here because a resize recovery can rebuild the main chain
+		// between Initialize and the job/gate that asks. Callers treat
+		// false as the single-chain path for this frame.
+		bool SplitAdopted()
+		{
+			if (s_gen_swap_chain_count == 0 || s_gen_swap_chain_count != s_multiplier - 1)
+				return false;
+			for (size_t i = 0; i < s_gen_swap_chain_count; i++)
+			{
+				VKSwapChain* const chain = s_gen_swap_chains[i];
+				if (!chain || chain->GetImageWidth() != s_extent.width ||
+					chain->GetImageHeight() != s_extent.height)
+					return false;
+			}
+			return true;
+		}
 
 		/// Interpolated frames are generated into images WE own, then copied into the acquired
 		/// swap chain image.
@@ -497,6 +518,10 @@ namespace GSLsfg
 		u32 s_diag_acquire_fail = 0; // wanted some, first swap-chain acquire failed
 		int s_diag_last_acquire = 0; // VkResult of that acquire
 		u32 s_diag_presented = 0;    // generated frames actually presented
+		// N-layer slice 2: generated presents per adopted layer index,
+		// printed on the [LSFG nlayer] line below. Temporary
+		// measurement; slice 4 (diagnostics cleanup) removes or folds it.
+		std::array<u32, MAX_GEN_LAYERS> s_diag_gen_presented = {};
 		u64 s_diag_slotwait_ns = 0;  // GS thread: waiting for this frame's slot fence
 		u64 s_diag_genloop_ns = 0;   // GS thread: acquire + generate + copy loop
 		std::atomic<u64> s_diag_enqwait_ns{0}; // GS + worker: presenter queue backpressure (EnqueuePresent runs on both)
@@ -901,6 +926,14 @@ namespace GSLsfg
 					s_diag_pacer_raw_n ? s_diag_pacer_sm_sum_ms / static_cast<double>(s_diag_pacer_raw_n) : 0.0,
 					static_cast<double>(s_diag_pacer_sm_max_ms),
 					static_cast<double>(s_diag_pacer_target), s_diag_pacer_ceiling, s_diag_pacer_limit);
+				// N-layer slice 2 measurement (slice 4 cleans up): which
+				// multiplier ran, how many generated chains were adopted,
+				// and how many generated presents each layer carried in
+				// this window. Split x4 at production 60 reads
+				// multiplier=4 adopted=3 gen_presented=600/600/600.
+				Console.WriteLn("[LSFG nlayer] multiplier=%u adopted=%zu gen_presented=%u/%u/%u.",
+					s_multiplier, s_gen_swap_chain_count, s_diag_gen_presented[0], s_diag_gen_presented[1],
+					s_diag_gen_presented[2]);
 				Console.WriteLn("LSFG waits: slot=%llums genloop=%llums enq=%llums pres=%llums.",
 					static_cast<unsigned long long>(s_diag_slotwait_ns / 1000000),
 					static_cast<unsigned long long>(s_diag_genloop_ns / 1000000),
@@ -1081,6 +1114,7 @@ namespace GSLsfg
 				}
 				s_diag_frames = s_diag_no_content = s_diag_other = s_diag_pacer_zero = 0;
 				s_diag_no_available = s_diag_acquire_fail = s_diag_presented = 0;
+				s_diag_gen_presented = {};
 				s_diag_slotwait_ns = s_diag_genloop_ns = 0;
 				s_diag_job_ns = s_diag_job_max_ns = s_diag_gacq_ns = s_diag_gacq_max_ns = 0;
 				s_diag_job_count = 0;
@@ -1619,31 +1653,48 @@ namespace GSLsfg
 		const VkExtent2D extent = {swap_chain->GetImageWidth(), swap_chain->GetImageHeight()};
 		const VkFormat format = swap_chain->GetTextureFormat();
 
-		// Step 3w: the generated-frame chain is usable only at x2 (one
-		// generated frame per real frame is what its pool has room
-		// for), with the main chain's exact geometry and format (the
-		// copy, blit and overlay paths assume one extent/format), and
-		// with an image to spare beyond the one being presented.
-		// Anything else falls back to the single chain; the reads here
-		// are build-time constants, safe under a running job like the
+		// Step 3w: the generated-frame chain is usable only with the
+		// main chain's exact geometry and format (the copy, blit and
+		// overlay paths assume one extent/format), and with an image
+		// to spare beyond the one being presented. Anything else
+		// falls back to the single chain; the reads here are
+		// build-time constants, safe under a running job like the
 		// geometry reads above.
-		// N-layer slice 1: only layer 0 can be adopted, and only at
-		// x2, exactly as before; extra offered chains are ignored
-		// until a later slice routes generated frames to them.
+		// N-layer slice 2: adoption is all-or-nothing across
+		// multiplier - 1 chains — generated frame i presents through
+		// chain i, so each pool carries one generated frame per real
+		// frame at any multiplier. One missing or mismatched chain
+		// means no split at all; a partial split would break both
+		// the pool accounting and the display-slot mapping.
+		const size_t wanted_gen_count = multiplier - 1;
+		std::array<VKSwapChain*, MAX_GEN_LAYERS> usable_gen_chains = {};
+		size_t usable_gen_count = 0;
+		if (gen_swap_chains && gen_chain_count >= wanted_gen_count)
+		{
+			for (size_t i = 0; i < wanted_gen_count; i++)
+			{
+				VKSwapChain* const chain = gen_swap_chains[i];
+				if (!chain || chain->GetImageWidth() != extent.width ||
+					chain->GetImageHeight() != extent.height || chain->GetTextureFormat() != format ||
+					chain->GetExtraAcquirableImages() < 1)
+				{
+					usable_gen_count = 0;
+					break;
+				}
+				usable_gen_chains[i] = chain;
+				usable_gen_count++;
+			}
+		}
+		const size_t adopted_gen_count = usable_gen_count;
 		VKSwapChain* const offered_gen_chain =
 			(gen_swap_chains && gen_chain_count >= 1) ? gen_swap_chains[0] : nullptr;
-		VKSwapChain* const usable_gen_chain =
-			(offered_gen_chain && multiplier == 2 && offered_gen_chain->GetImageWidth() == extent.width &&
-				offered_gen_chain->GetImageHeight() == extent.height &&
-				offered_gen_chain->GetTextureFormat() == format &&
-				offered_gen_chain->GetExtraAcquirableImages() >= 1) ?
-				offered_gen_chain :
-				nullptr;
-		const size_t adopted_gen_count = usable_gen_chain ? 1 : 0;
+
+		bool same_gen_chains = adopted_gen_count == s_gen_swap_chain_count;
+		for (size_t i = 0; same_gen_chains && i < adopted_gen_count; i++)
+			same_gen_chains = usable_gen_chains[i] == s_gen_swap_chains[i];
 
 		if (s_active && extent.width == s_extent.width && extent.height == s_extent.height &&
-			format == s_format && multiplier == s_multiplier && usable_gen_chain == s_gen_swap_chains[0] &&
-			adopted_gen_count == s_gen_swap_chain_count &&
+			format == s_format && multiplier == s_multiplier && same_gen_chains &&
 			GSConfig.LsfgPerformance == s_performance_requested && GSConfig.LsfgFp16 == s_fp16_requested &&
 			flow_scale_percent == s_flow_scale_percent)
 		{
@@ -1740,35 +1791,40 @@ namespace GSLsfg
 
 		s_frame_index = 0;
 		s_active = true;
-		s_gen_swap_chains = {};
-		s_gen_swap_chains[0] = usable_gen_chain;
+		s_gen_swap_chains = usable_gen_chains;
 		s_gen_swap_chain_count = adopted_gen_count;
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
-		// Step 3z: the display toggle runs exactly while the second
-		// chain is adopted. Single-chain fallback (x3/x4, geometry or
-		// format mismatch, chain creation failure) leaves the generated
-		// layer hidden and the screen shows the main chain's presents
-		// exactly as before the split. The idempotent return above
-		// keeps the previous state, which is the same adoption state.
-		SetGenDisplayToggle(s_gen_swap_chain_count > 0, static_cast<unsigned>(s_gen_swap_chain_count));
+		// Step 3z: the display toggle runs exactly while the split is
+		// adopted — at x2 only, for now. N-layer slice 2 routes x3/x4
+		// generated presents through their own chains but keeps those
+		// layers hidden (the toggle's slot phase is still the
+		// two-slot form; slice 3 generalises it), so above x2 the
+		// screen shows the real frames only while the production
+		// cycle proves the split. Single-chain fallback leaves every
+		// generated layer hidden exactly as before the split. The
+		// idempotent return above keeps the previous state, which is
+		// the same adoption state.
+		SetGenDisplayToggle(s_gen_swap_chain_count > 0 && multiplier == 2,
+			static_cast<unsigned>(s_gen_swap_chain_count));
 		Console.WriteLn("LSFG: frame generation active (%ux, %ux%u).", multiplier, extent.width, extent.height);
 		// Step 3w: which destination the generated frames take is the
 		// slice's independent variable, so say it in the log either
 		// way — a silent fallback would read as a failed experiment.
 		if (s_gen_swap_chain_count > 0)
 		{
-			Console.WriteLn("[LSFG step3w] generated frames present through the second chain "
-							"(images=%u extra=%u, display toggle on).",
-				s_gen_swap_chains[0]->GetImageCount(), s_gen_swap_chains[0]->GetExtraAcquirableImages());
+			Console.WriteLn("[LSFG nlayer] generated frames present through %zu generated chain(s) "
+							"(images=%u extra=%u each, display toggle %s).",
+				s_gen_swap_chain_count, s_gen_swap_chains[0]->GetImageCount(),
+				s_gen_swap_chains[0]->GetExtraAcquirableImages(), multiplier == 2 ? "on" : "off (hidden)");
 		}
 		else if (offered_gen_chain)
 		{
-			Console.WriteLn("[LSFG step3w] second chain not usable (multiplier=%u, gen %ux%u extra=%u); "
-							"generated frames stay on the main chain.",
-				multiplier, offered_gen_chain->GetImageWidth(), offered_gen_chain->GetImageHeight(),
-				offered_gen_chain->GetExtraAcquirableImages());
+			Console.WriteLn("[LSFG nlayer] generated chains not usable (multiplier=%u, offered=%zu, "
+							"gen0 %ux%u extra=%u); generated frames stay on the main chain.",
+				multiplier, gen_chain_count, offered_gen_chain->GetImageWidth(),
+				offered_gen_chain->GetImageHeight(), offered_gen_chain->GetExtraAcquirableImages());
 		}
 		return true;
 	}
@@ -2648,17 +2704,16 @@ namespace GSLsfg
 
 		const u64 pdrain_start = DiagNowNs();
 		// Step 3x: one outstanding present may pass, but only
-		// under the two-layer split (see the accounting above).
-		// The conditions mirror the job's destination-chain
-		// choice, so a geometry-mismatched second chain — where
-		// generated presents fall back to the shared pool —
-		// keeps the strict predicate step 3u proved mandatory
-		// there.
-		VKSwapChain* const gen_chain0 = AdoptedGenChain(0);
-		const bool two_layer = gen_chain0 && s_multiplier == 2 &&
-			gen_chain0->GetImageWidth() == s_extent.width &&
-			gen_chain0->GetImageHeight() == s_extent.height;
-		const size_t outstanding_limit = two_layer ? 1 : 0;
+		// under the layer split (see the accounting above).
+		// N-layer slice 2: the condition is the split itself, at
+		// any multiplier — one outstanding present holds at most
+		// one extra drawable on whichever chain it targets, and
+		// every pool keeps its one-image slack. The conditions
+		// mirror the job's destination-chain choice, so a
+		// geometry-mismatched generated chain — where generated
+		// presents fall back to the shared pool — keeps the
+		// strict predicate step 3u proved mandatory there.
+		const size_t outstanding_limit = SplitAdopted() ? 1 : 0;
 		bool drained;
 		size_t outstanding_at_pass = 0;
 		{
@@ -3024,31 +3079,30 @@ namespace GSLsfg
 			s_init_failed.store(true, std::memory_order_relaxed);
 		}
 
-		// Step 3w (two-layer split): the generated frames' destination
-		// chain. With a usable second chain (Initialize validated x2,
-		// geometry, format and spare image) every generated acquire,
-		// copy, overlay and present below goes through it, so its
-		// drawable pool carries one generated frame per real frame
-		// instead of sharing the real frame's pool at two per frame
-		// with zero slack. The geometry is re-checked here because a
+		// Step 3w (layer split), N-layer slice 2: the generated
+		// frames' destination chains. With the split adopted
+		// (Initialize validated multiplier - 1 chains, geometry,
+		// format and a spare image each) generated frame i's
+		// acquire, copy, overlay and present go through chain i, so
+		// every drawable pool carries one frame per real frame
+		// instead of the main pool carrying multiplier frames with
+		// zero slack. The geometry is re-checked here because a
 		// resize recovery can rebuild the main chain between
-		// Initialize and this job; a mismatched second chain falls
-		// back to the main chain for this frame rather than copying
-		// into the wrong extent. Real-frame paths keep swap_chain.
-		// N-layer slice 1: the destination is still a single chain —
-		// layer 0 when adopted at x2, the main chain otherwise. A
-		// later slice picks AdoptedGenChain(i) per generated frame.
-		VKSwapChain* const gen_chain0 = AdoptedGenChain(0);
-		VKSwapChain* const dst_chain =
-			(gen_chain0 && s_multiplier == 2 && gen_chain0->GetImageWidth() == s_extent.width &&
-				gen_chain0->GetImageHeight() == s_extent.height) ?
-				gen_chain0 :
-				swap_chain;
+		// Initialize and this job; any mismatch falls back to the
+		// main chain for every generated frame this job rather than
+		// copying into the wrong extent. Real-frame paths keep
+		// swap_chain.
+		const bool split = SplitAdopted();
+		const auto dst_chain_for = [split, swap_chain](size_t i) -> VKSwapChain* {
+			return split ? AdoptedGenChain(i) : swap_chain;
+		};
 
 		// ★ The budget is what Vulkan allows us to HOLD, not the image count. Using
 		// GetImageCount() - 1 here is what crashed the driver: with min=3 and 3 images the real
 		// budget is zero, and acquiring anyway is undefined behaviour rather than a failed call.
-		const size_t acquire_budget = dst_chain->GetExtraAcquirableImages();
+		// Under the split each generated chain's budget covers its
+		// one generated frame; the loop below checks it per chain.
+		const size_t acquire_budget = swap_chain->GetExtraAcquirableImages();
 		const size_t per_frame_images = std::max<u32>(s_multiplier, 2u) - 1u;
 		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
 		// Step 3c: `wanted` arrives from the GS thread, which asked the pacer
@@ -3077,8 +3131,13 @@ namespace GSLsfg
 		size_t acquired = 0;
 		const u64 genloop_start = DiagNowNs();
 		s_diag_cyc_jproc_ns += genloop_start - jproc_start;
-		for (size_t i = 0; i < generations && i < acquire_budget && i < VideoCore::FrameGen::MAX_GENERATIONS; i++)
+		for (size_t i = 0; i < generations && i < VideoCore::FrameGen::MAX_GENERATIONS &&
+			(split || i < acquire_budget);
+			i++)
 		{
+			VKSwapChain* const dst_chain = dst_chain_for(i);
+			if (split && dst_chain->GetExtraAcquirableImages() < 1)
+				break; // no spare image on this layer's pool; drop the rest
 			// ★ Bounded, but NOT zero. A zero timeout looks right — an interpolated frame is a
 			// bonus, so why stall for one — and it silently disables the entire feature: under
 			// FIFO the presentation engine hands an image back at a vblank, so at steady state
@@ -3361,8 +3420,10 @@ namespace GSLsfg
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
+			VKSwapChain* const dst_chain = dst_chain_for(i);
+			const int gen_layer_index = split ? static_cast<int>(i) : -1;
 			if (!EnqueuePresent({dst_chain->GetSwapChain(), slot.done_sems[i], acquired_index[i],
-					dst_chain != swap_chain ? 0 : -1}))
+					gen_layer_index}))
 			{
 				// The presenter is stopping (shutdown on this same thread makes
 				// this unreachable in practice): present directly, waiting on
@@ -3374,9 +3435,12 @@ namespace GSLsfg
 					break;
 				// Step 3z: direct-present fallback stamps the toggle
 				// exactly like the presenter path does.
-				if (dst_chain != swap_chain)
-					NoteGenPresented(0);
+				if (gen_layer_index >= 0)
+					NoteGenPresented(static_cast<unsigned>(gen_layer_index));
 			}
+			// N-layer slice 2 measurement (slice 4 cleans up).
+			if (gen_layer_index >= 0)
+				s_diag_gen_presented[static_cast<size_t>(gen_layer_index)]++;
 			presented_generated++;
 		}
 
@@ -3565,15 +3629,17 @@ namespace GSLsfg
 		size_t wanted = 0;
 		if (frame_has_new_content && !s_gen_images.empty())
 		{
-			// Step 3w: capacity is the destination chain's spare-image
-			// count — the second chain's when the split is in effect,
-			// the main chain's otherwise. The adopted chain is only
-			// set when Initialize validated it (x2, spare image >= 1),
-			// and the gate above means it cannot change under this read.
-			VKSwapChain* const gen_chain0 = AdoptedGenChain(0);
-			VKSwapChain* const dst_chain = gen_chain0 ? gen_chain0 : swap_chain;
-			wanted = s_frame_gen->WantedGenerations(
-				std::min<size_t>(s_multiplier - 1u, dst_chain->GetExtraAcquirableImages()));
+			// Step 3w: capacity is the destination pools' spare-image
+			// count. N-layer slice 2: under the split each generated
+			// chain spares one image for its one generated frame, so
+			// capacity is multiplier - 1; on the single chain it is
+			// the main chain's spare count, as before. The adopted
+			// chains are only set when Initialize validated them, and
+			// the gate above means they cannot change under this read.
+			const size_t capacity = SplitAdopted() ?
+				s_multiplier - 1u :
+				std::min<size_t>(s_multiplier - 1u, swap_chain->GetExtraAcquirableImages());
+			wanted = s_frame_gen->WantedGenerations(capacity);
 			NotePacerDiag(s_frame_gen->LastPacerDiag());
 		}
 
