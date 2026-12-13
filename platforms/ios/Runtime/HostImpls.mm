@@ -731,6 +731,7 @@ namespace CocoaTools {
             Console.WriteLn("[LSFG step3v] layer pre-swapchain: maximumDrawableCount=%lu "
                             "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
                             "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f",
+                index,
                 (unsigned long)mtl.maximumDrawableCount,
                 (int)mtl.allowsNextDrawableTimeout,
                 (int)mtl.presentsWithTransaction,
@@ -770,7 +771,7 @@ namespace CocoaTools {
     // so its layer has a drawable pool of its own; that separation is
     // the whole point of the split. Signature must match
     // common/CocoaTools.h, as with CreateMetalLayer.
-    bool CreateGenMetalLayer(WindowInfo* wi) {
+    bool CreateGenMetalLayer(WindowInfo* wi, unsigned index) {
         if (wi->surface_handle) return true;
 
         __block void* layer = nullptr;
@@ -778,7 +779,7 @@ namespace CocoaTools {
         void (^fetchLayer)(void) = ^{
             UIView* view = (__bridge UIView*)wi->window_handle;
             if (![view isKindOfClass:[ARMSX2GameView class]]) view = g_gameRenderView;
-            UIView* gen = view ? [(ARMSX2GameView*)view armsx2GenView] : nil;
+            UIView* gen = view ? [(ARMSX2GameView*)view armsx2GenViewAtIndex:index] : nil;
             CALayer* backing = gen ? [gen layer] : nil;
             if ([backing isKindOfClass:[CAMetalLayer class]]) {
                 layer = (__bridge_retained void*)backing;
@@ -801,7 +802,7 @@ namespace CocoaTools {
         // same form as the step 3v main-layer line.
         {
             CAMetalLayer* mtl = (__bridge CAMetalLayer*)layer;
-            Console.WriteLn("[LSFG step3w] gen layer: maximumDrawableCount=%lu "
+            Console.WriteLn("[LSFG step3w] gen layer %u: maximumDrawableCount=%lu "
                             "allowsNextDrawableTimeout=%d presentsWithTransaction=%d "
                             "framebufferOnly=%d pixelFormat=%lu drawableSize=%.0fx%.0f hidden=%d",
                 (unsigned long)mtl.maximumDrawableCount,

@@ -50,24 +50,39 @@
 // block on, or be blocked by, the production threads, and a torn or
 // one-refresh-stale read costs at most a visual repeat/skip.
 namespace {
+// N-layer slice 1: the toggle state is sized for the maximum
+// generated-layer count (multiplier cap 4, so 3 generated layers),
+// but only layer 0 is ever enabled or noted so far — the tick below
+// still runs the step 3z two-slot phase decision against layer 0,
+// so x2 display behaviour is unchanged. The count is recorded for
+// the later slice that generalises the phase decision to N slots.
+constexpr unsigned kMaxGenLayers = 3;
 std::atomic<bool> s_gen_toggle_enabled{false};
-std::atomic<double> s_last_gen_present_time{0.0}; // CACurrentMediaTime base
+std::atomic<unsigned> s_gen_toggle_layer_count{0};
+std::atomic<double> s_last_gen_present_time[kMaxGenLayers]{}; // CACurrentMediaTime base
 } // namespace
 
 namespace CocoaTools {
-void SetGenLayerDisplayToggleEnabled(bool enabled) {
+void SetGenLayerDisplayToggleEnabled(bool enabled, unsigned gen_layer_count) {
     s_gen_toggle_enabled.store(enabled, std::memory_order_relaxed);
-    if (!enabled)
-        s_last_gen_present_time.store(0.0, std::memory_order_relaxed);
+    s_gen_toggle_layer_count.store(enabled ? gen_layer_count : 0, std::memory_order_relaxed);
+    if (!enabled) {
+        for (auto& t : s_last_gen_present_time)
+            t.store(0.0, std::memory_order_relaxed);
+    }
 }
-void NoteGenFramePresented() {
-    s_last_gen_present_time.store(CACurrentMediaTime(), std::memory_order_relaxed);
+void NoteGenFramePresented(unsigned index) {
+    if (index < kMaxGenLayers)
+        s_last_gen_present_time[index].store(CACurrentMediaTime(), std::memory_order_relaxed);
 }
 } // namespace CocoaTools
 
 @interface ARMSX2GameView ()
 @property (nonatomic, strong) CADisplayLink *armsx2FrameRateLink;
-@property (nonatomic, strong) ARMSX2GenView *armsx2GenViewStorage;
+// N-layer slice 1: generated views by layer index, created on
+// demand up to the highest index requested. Only index 0 exists
+// until a later slice requests more (x3/x4).
+@property (nonatomic, strong) NSMutableArray<ARMSX2GenView *> *armsx2GenViews;
 // Step 3z toggle counters (main thread only), logged and reset every
 // ~1200 enabled ticks so the session log shows the toggle actually
 // alternating at refresh cadence without flooding it.
@@ -102,20 +117,34 @@ void NoteGenFramePresented() {
     return self;
 }
 - (UIView *)armsx2GenView {
-    [self armsx2EnsureGenView];
-    return self.armsx2GenViewStorage;
+    return [self armsx2GenViewAtIndex:0];
+}
+- (UIView *)armsx2GenViewAtIndex:(NSUInteger)index {
+    [self armsx2EnsureGenViewAtIndex:index];
+    return self.armsx2GenViews[index];
 }
 - (void)armsx2EnsureGenView {
-    if (self.armsx2GenViewStorage)
+    [self armsx2EnsureGenViewAtIndex:0];
+}
+- (void)armsx2EnsureGenViewAtIndex:(NSUInteger)index {
+    if (!self.armsx2GenViews)
+        self.armsx2GenViews = [NSMutableArray array];
+    if (index < self.armsx2GenViews.count)
         return;
-    ARMSX2GenView *gen = [[ARMSX2GenView alloc] initWithFrame:self.bounds];
-    gen.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    gen.userInteractionEnabled = NO;
-    gen.opaque = YES;
-    gen.backgroundColor = [UIColor blackColor];
-    gen.hidden = YES;
-    [self addSubview:gen];
-    self.armsx2GenViewStorage = gen;
+    // Create every layer up to the requested index, in order, so
+    // z-order is index order (higher index on top). Display control
+    // is by exclusive hidden toggling, not z-order; stacking only
+    // decides which layer wins if a toggle lands a tick late.
+    while (self.armsx2GenViews.count <= index) {
+        ARMSX2GenView *gen = [[ARMSX2GenView alloc] initWithFrame:self.bounds];
+        gen.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        gen.userInteractionEnabled = NO;
+        gen.opaque = YES;
+        gen.backgroundColor = [UIColor blackColor];
+        gen.hidden = YES;
+        [self addSubview:gen];
+        [self.armsx2GenViews addObject:gen];
+    }
     [self armsx2ApplyNativeContentScale];
 }
 - (void)didMoveToWindow {
@@ -170,12 +199,16 @@ void NoteGenFramePresented() {
     // exactly what step 3y measured. Phase drift or a late drawable
     // shows up as one repeated or skipped generated frame, nothing
     // worse; the gate never waits on this.
-    ARMSX2GenView *gen = self.armsx2GenViewStorage;
+    // N-layer slice 1: only layer 0 exists and only its toggle runs
+    // (step 3z logic unchanged). Later slices generalise this tick
+    // to pick the visible layer by slot; until then layers above 0
+    // are never created, let alone shown.
+    ARMSX2GenView *gen = self.armsx2GenViews.firstObject;
     if (!gen)
         return;
     BOOL visible = NO;
     if (s_gen_toggle_enabled.load(std::memory_order_relaxed)) {
-        const double gen_time = s_last_gen_present_time.load(std::memory_order_relaxed);
+        const double gen_time = s_last_gen_present_time[0].load(std::memory_order_relaxed);
         double interval = link.targetTimestamp - link.timestamp;
         if (!(interval > 0.0) || interval > 0.05)
             interval = 1.0 / 120.0;
@@ -229,10 +262,10 @@ void NoteGenFramePresented() {
     // Step 3w: the generated-frame layer must match the game layer's
     // scale exactly, or its swap chain geometry would differ from the
     // real frame's and GSLsfg would fall back to the single chain.
-    if (self.armsx2GenViewStorage) {
-        self.armsx2GenViewStorage.contentScaleFactor = scale;
-        self.armsx2GenViewStorage.layer.contentsScale = scale;
-        ((CAMetalLayer*)self.armsx2GenViewStorage.layer).contentsScale = scale;
+    for (ARMSX2GenView *gen in self.armsx2GenViews) {
+        gen.contentScaleFactor = scale;
+        gen.layer.contentsScale = scale;
+        ((CAMetalLayer*)gen.layer).contentsScale = scale;
     }
 }
 - (void)layoutSubviews {
@@ -249,8 +282,10 @@ void NoteGenFramePresented() {
     // same frame, same drawableSize — so both swap chains always share
     // one geometry (see armsx2ApplyNativeContentScale).
     [self armsx2EnsureGenView];
-    self.armsx2GenViewStorage.frame = self.bounds;
-    ((CAMetalLayer *)self.armsx2GenViewStorage.layer).drawableSize = mtl.drawableSize;
+    for (ARMSX2GenView *gen in self.armsx2GenViews) {
+        gen.frame = self.bounds;
+        ((CAMetalLayer *)gen.layer).drawableSize = mtl.drawableSize;
+    }
     int w = std::max(1, (int)(self.bounds.size.width * scale + 0.5));
     int h = std::max(1, (int)(self.bounds.size.height * scale + 0.5));
     float s = (float)scale;

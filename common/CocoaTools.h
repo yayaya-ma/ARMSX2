@@ -3,6 +3,7 @@
 
 #ifdef __APPLE__
 
+#include <cstddef>
 #include <string>
 #include <optional>
 
@@ -14,14 +15,20 @@ namespace CocoaTools
 	bool CreateMetalLayer(WindowInfo* wi);
 	void DestroyMetalLayer(WindowInfo* wi);
 
-	/// LSFG step 3w (two-layer split): like CreateMetalLayer, but for the
+	/// LSFG step 3w (two-layer split): like CreateMetalLayer, but for a
 	/// generated-frame layer layered above the game view's own. On success
 	/// the retained CAMetalLayer is in wi->surface_handle (release it with
 	/// DestroyMetalLayer, exactly like the main layer); wi is otherwise a
-	/// copy of the main window's WindowInfo. Only iOS has a generated-frame
-	/// view; everywhere else this returns false and frame generation keeps
+	/// copy of the main window's WindowInfo. Only iOS has generated-frame
+	/// views; everywhere else this returns false and frame generation keeps
 	/// presenting generated frames through the main swap chain.
-	bool CreateGenMetalLayer(WindowInfo* wi);
+	///
+	/// N-layer slice 1: index selects which generated layer (0 is the
+	/// step 3w layer; higher indices are created on demand for x3/x4,
+	/// where each generated frame in display order gets its own layer
+	/// and drawable pool). Only index 0 is requested so far, so x2
+	/// behaviour is unchanged.
+	bool CreateGenMetalLayer(WindowInfo* wi, unsigned index = 0);
 
 	/// LSFG step 3z (two-layer display sync, slice c): the generated-frame
 	/// layer starts hidden (step 3w) and only alternates on screen while
@@ -32,8 +39,14 @@ namespace CocoaTools
 	/// frontend's display-link tick can phase the hidden toggle to the
 	/// refresh grid. Both are no-ops where there is no generated-frame
 	/// view (macOS). Callable from any thread; neither blocks.
-	void SetGenLayerDisplayToggleEnabled(bool enabled);
-	void NoteGenFramePresented();
+	/// N-layer slice 1: gen_layer_count is how many generated layers
+	/// the toggle alternates (multiplier - 1 when the split is in
+	/// effect); NoteGenFramePresented carries the layer index a
+	/// generated present was issued to. Only count 1 / index 0 occur
+	/// so far (x2); the toggle's phase logic generalises in a later
+	/// slice.
+	void SetGenLayerDisplayToggleEnabled(bool enabled, unsigned gen_layer_count = 1);
+	void NoteGenFramePresented(unsigned index = 0);
 	std::optional<float> GetViewRefreshRate(const WindowInfo& wi);
 
 	/// Mark an NSMenu as the help menu

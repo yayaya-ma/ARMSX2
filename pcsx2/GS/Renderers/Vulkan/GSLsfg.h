@@ -6,6 +6,7 @@
 #include "GS/Renderers/Vulkan/VKLoader.h"
 #include "common/Pcsx2Defs.h"
 
+#include <cstddef>
 #include <mutex>
 #include <string>
 
@@ -27,6 +28,13 @@ class VKSwapChain;
 /// build whose fetch did not produce the library), so call sites need no #ifdef of their own.
 namespace GSLsfg
 {
+	/// N-layer slice 1: maximum generated-frame layers the split can
+	/// use — one per generated frame in display order at the multiplier
+	/// cap of 4. Containers are sized by this even though only layer 0
+	/// is created/adopted so far (x2); x3/x4 still fall back to the
+	/// single chain until a later slice creates the extra chains.
+	inline constexpr u32 MAX_GEN_LAYERS = 3;
+
 	/// Why frame generation is unavailable, for the UI to explain rather than just grey a row out.
 	/// Ordered by how early it is decided; the first failing reason is the one reported.
 	enum class Unavailable : u8
@@ -110,20 +118,24 @@ namespace GSLsfg
 	/// It never rebuilds the swap chain, and returns false while SwapChainNeedsRebuild says the
 	/// chain needs it.
 	///
-	/// Step 3w (two-layer split, slices a+b): gen_swap_chain, when given,
-	/// is a second swap chain on its own CAMetalLayer (its own drawable
-	/// pool) that generated frames are acquired from, copied into and
-	/// presented through, while real frames keep using swap_chain. It is
-	/// used only at multiplier 2 and only when its geometry and format
-	/// match swap_chain's and it has an image to spare; anything else
-	/// (including x3/x4, whose generated demand would exceed the second
-	/// pool) falls back to presenting generated frames through
-	/// swap_chain exactly as before. The caller owns both chains and
+	/// Step 3w (two-layer split, slices a+b): a generated-frame swap
+	/// chain on its own CAMetalLayer (its own drawable pool) that
+	/// generated frames are acquired from, copied into and presented
+	/// through, while real frames keep using swap_chain.
+	///
+	/// N-layer slice 1: gen_swap_chains is the array of generated
+	/// chains by layer index (gen_chain_count entries, at most
+	/// MAX_GEN_LAYERS). Adoption still requires multiplier 2 with
+	/// exactly the layer-0 chain usable (geometry and format matching
+	/// swap_chain's, an image to spare); anything else — including
+	/// x3/x4, whose extra chains are not created yet — falls back to
+	/// presenting generated frames through swap_chain exactly as
+	/// before. A later slice adopts multiplier - 1 chains and routes
+	/// generated frame i to chain i. The caller owns all chains and
 	/// must drain the presenter (DrainPresenterForSwapChainTeardown)
-	/// before destroying either, as for the main chain alone. Through
-	/// slice b the generated layer stays hidden, so only real frames
-	/// reach the screen; the display toggle is slice c.
-	bool Initialize(VKSwapChain* swap_chain, VKSwapChain* gen_swap_chain, u32 multiplier);
+	/// before destroying any of them, as for the main chain alone.
+	bool Initialize(VKSwapChain* swap_chain, VKSwapChain* const* gen_swap_chains, size_t gen_chain_count,
+		u32 multiplier);
 
 	/// Release everything. Safe to call when never initialised. MUST be called before the
 	/// swapchain it was initialised against is destroyed.

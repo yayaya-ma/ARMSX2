@@ -61,14 +61,16 @@ public:
 	// min/max), replacing both the present-mode base count and the
 	// frame-generation extra-image logic; the generated-frame chain asks
 	// for 3 so its pool matches the layer's drawable pool instead of
-	// clamping to the FIFO base of 2. use_gen_metal_layer marks the chain
-	// as presenting into the generated-frame CAMetalLayer, so surface
-	// recreation re-acquires that layer (CocoaTools::CreateGenMetalLayer)
-	// instead of the game view's. Both default to the historical
-	// behaviour, so existing callers are unchanged.
+	// clamping to the FIFO base of 2. gen_layer_index marks the chain
+	// as presenting into generated-frame CAMetalLayer index (N-layer
+	// slice 1: -1 is the main chain, 0 is the step 3w layer, higher
+	// indices are the x3/x4 layers), so surface recreation re-acquires
+	// that layer (CocoaTools::CreateGenMetalLayer) instead of the game
+	// view's. Both default to the historical behaviour, so existing
+	// callers are unchanged.
 	static std::unique_ptr<VKSwapChain> Create(const WindowInfo& wi, VkSurfaceKHR surface, VkPresentModeKHR present_mode,
 		std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count = 0,
-		bool use_gen_metal_layer = false);
+		int gen_layer_index = -1);
 
 	/// Returns the Vulkan present mode for a given vsync mode that is compatible with this device.
 	static bool SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mode, VkPresentModeKHR* present_mode);
@@ -162,7 +164,7 @@ public:
 private:
 	VKSwapChain(const WindowInfo& wi, VkSurfaceKHR surface, VkPresentModeKHR present_mode,
 		std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count = 0,
-		bool use_gen_metal_layer = false);
+		int gen_layer_index = -1);
 
 	static std::optional<VkSurfaceFormatKHR> SelectSurfaceFormat(VkSurfaceKHR surface);
 	static bool SurfaceListsNoFormats(VkSurfaceKHR surface);
@@ -206,7 +208,7 @@ private:
 	// (resize, present-mode change, surface recreation) re-asks for the
 	// same image count and the same layer.
 	u32 m_requested_image_count = 0;
-	bool m_use_gen_metal_layer = false;
+	int m_gen_layer_index = -1;
 
 	std::mutex m_acquire_mutex;
 };

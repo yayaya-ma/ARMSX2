@@ -3661,9 +3661,10 @@ void GSDeviceVK::Destroy()
 		RemotePlayRelease(true);
 #endif
 
-	// Step 3w: the generated-frame chain goes with the main one, while
-	// the device it was created against is still alive.
-	m_gen_swap_chain.reset();
+	// Step 3w: the generated-frame chains go with the main one, while
+	// the device they were created against is still alive.
+	for (auto& gen_chain : m_gen_swap_chains)
+		gen_chain.reset();
 	m_swap_chain.reset();
 
 	if (m_device != VK_NULL_HANDLE)
@@ -3801,14 +3802,16 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 		return;
 	}
 
-	// Step 3w: the generated-frame chain follows the same resize, under
-	// the same presenter drain above. A failed resize drops it; the
-	// next UpdateFrameGeneration recreates it or falls back.
-	if (m_gen_swap_chain &&
-		!m_gen_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+	// Step 3w: the generated-frame chains follow the same resize, under
+	// the same presenter drain above. A failed resize drops that chain;
+	// the next UpdateFrameGeneration recreates it or falls back.
+	for (auto& gen_chain : m_gen_swap_chains)
 	{
-		Console.Error("[LSFG step3w] failed to resize the generated-frame swap chain; dropping it.");
-		m_gen_swap_chain.reset();
+		if (gen_chain && !gen_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
+		{
+			Console.Error("[LSFG step3w] failed to resize a generated-frame swap chain; dropping it.");
+			gen_chain.reset();
+		}
 	}
 
 	m_window_info = m_swap_chain->GetWindowInfo();
@@ -3832,7 +3835,8 @@ void GSDeviceVK::DestroySurface()
 	// chain's handle.
 	GSLsfg::DrainPresenterForSwapChainTeardown();
 	WaitForGPUIdle();
-	m_gen_swap_chain.reset();
+	for (auto& gen_chain : m_gen_swap_chains)
+		gen_chain.reset();
 	m_swap_chain.reset();
 }
 
@@ -3892,17 +3896,25 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	if (!m_swap_chain->SetPresentMode(present_mode))
 	{
 		pxFailRel("Failed to update swap chain present mode.");
-		// Step 3w: the generated-frame chain does not outlive the main
-		// chain it mirrors.
-		m_gen_swap_chain.reset();
+		// Step 3w: the generated-frame chains do not outlive the main
+		// chain they mirror.
+		for (auto& gen_chain : m_gen_swap_chains)
+			gen_chain.reset();
 		m_swap_chain.reset();
 	}
-	else if (m_gen_swap_chain && !m_gen_swap_chain->SetPresentMode(present_mode))
+	else
 	{
-		// Step 3w: same present mode on both chains, under the same
-		// drain; a failure drops only the split.
-		Console.Error("[LSFG step3w] failed to update the generated-frame present mode; dropping it.");
-		m_gen_swap_chain.reset();
+		// Step 3w: same present mode on every chain, under the same
+		// drain; a failure drops only that generated chain (and with
+		// it the split, until Ensure recreates it).
+		for (auto& gen_chain : m_gen_swap_chains)
+		{
+			if (gen_chain && !gen_chain->SetPresentMode(present_mode))
+			{
+				Console.Error("[LSFG step3w] failed to update a generated-frame present mode; dropping it.");
+				gen_chain.reset();
+			}
+		}
 	}
 }
 
@@ -3944,11 +3956,15 @@ void GSDeviceVK::UpdateFrameGeneration()
 		// may still hold generated presents against it, so drain
 		// before destroying, exactly as on the teardown paths. This
 		// runs once on the disabling frame; the chain is null after.
-		if (m_gen_swap_chain)
+		bool any_gen_chain = false;
+		for (const auto& gen_chain : m_gen_swap_chains)
+			any_gen_chain = any_gen_chain || gen_chain != nullptr;
+		if (any_gen_chain)
 		{
 			GSLsfg::DrainPresenterForSwapChainTeardown();
 			WaitForGPUIdle();
-			m_gen_swap_chain.reset();
+			for (auto& gen_chain : m_gen_swap_chains)
+				gen_chain.reset();
 		}
 		return;
 	}
@@ -3967,27 +3983,36 @@ void GSDeviceVK::UpdateFrameGeneration()
 	// kept allocated across multiplier changes to avoid recreate
 	// churn; Initialize treats the pointer change as a configuration
 	// change either way.
+	// N-layer slice 1: only layer 0 is ensured and handed over, and
+	// only at x2, exactly as before. A later slice ensures
+	// multiplier - 1 chains here and passes them all.
+	size_t gen_chain_count = 0;
+	std::array<VKSwapChain*, MAX_GEN_SWAP_CHAINS> gen_chains = {};
 	if (GSConfig.LsfgMultiplier == 2)
-		EnsureGenSwapChain();
-	GSLsfg::Initialize(m_swap_chain.get(),
-		GSConfig.LsfgMultiplier == 2 ? m_gen_swap_chain.get() : nullptr, GSConfig.LsfgMultiplier);
+	{
+		EnsureGenSwapChain(0);
+		gen_chains[0] = m_gen_swap_chains[0].get();
+		gen_chain_count = 1;
+	}
+	GSLsfg::Initialize(m_swap_chain.get(), gen_chains.data(), gen_chain_count, GSConfig.LsfgMultiplier);
 }
 
-bool GSDeviceVK::EnsureGenSwapChain()
+bool GSDeviceVK::EnsureGenSwapChain(unsigned index)
 {
 	// Step 3w (two-layer split, slices a+b): the generated-frame chain
 	// on its own CAMetalLayer. Creation is attempted only when the
 	// chain is missing or mismatched, and every failure path leaves
-	// m_gen_swap_chain null so Initialize falls back to presenting
+	// the chain null so Initialize falls back to presenting
 	// generated frames through the main chain — the split must never
 	// take frame generation (or the renderer) down with it.
-	if (!m_swap_chain)
+	if (!m_swap_chain || index >= MAX_GEN_SWAP_CHAINS)
 		return false;
+	std::unique_ptr<VKSwapChain>& gen_swap_chain = m_gen_swap_chains[index];
 
-	if (m_gen_swap_chain)
+	if (gen_swap_chain)
 	{
-		if (m_gen_swap_chain->GetImageWidth() == m_swap_chain->GetImageWidth() &&
-			m_gen_swap_chain->GetImageHeight() == m_swap_chain->GetImageHeight())
+		if (gen_swap_chain->GetImageWidth() == m_swap_chain->GetImageWidth() &&
+			gen_swap_chain->GetImageHeight() == m_swap_chain->GetImageHeight())
 		{
 			return true; // steady state; nothing to do
 		}
@@ -3996,7 +4021,7 @@ bool GSDeviceVK::EnsureGenSwapChain()
 		// the old handle, so drain first, as on every teardown path.
 		GSLsfg::DrainPresenterForSwapChainTeardown();
 		WaitForGPUIdle();
-		m_gen_swap_chain.reset();
+		gen_swap_chain.reset();
 	}
 
 #if defined(__APPLE__)
@@ -4009,7 +4034,7 @@ bool GSDeviceVK::EnsureGenSwapChain()
 
 	WindowInfo gen_wi = m_window_info;
 	gen_wi.surface_handle = nullptr; // CreateGenMetalLayer fills it with the generated layer
-	if (!CocoaTools::CreateGenMetalLayer(&gen_wi))
+	if (!CocoaTools::CreateGenMetalLayer(&gen_wi, index))
 	{
 		Console.Error("[LSFG step3w] no generated-frame layer; generated frames stay on the main chain.");
 		return false;
@@ -4028,19 +4053,19 @@ bool GSDeviceVK::EnsureGenSwapChain()
 	// generation is on), and exactly 3 images: the FIFO base of 2
 	// would clamp the pool below the layer's drawable count and
 	// remove the slack the split exists to create.
-	m_gen_swap_chain = VKSwapChain::Create(gen_wi, surface, m_swap_chain->GetPresentMode(), std::nullopt,
-		3, true);
-	if (!m_gen_swap_chain)
+	gen_swap_chain = VKSwapChain::Create(gen_wi, surface, m_swap_chain->GetPresentMode(), std::nullopt,
+		3, static_cast<int>(index));
+	if (!gen_swap_chain)
 	{
 		Console.Error("[LSFG step3w] failed to create the generated-frame swap chain; "
 					  "generated frames stay on the main chain.");
 		return false;
 	}
 
-	Console.WriteLn("[LSFG step3w] generated-frame swap chain created: images=%u extra=%u %ux%u "
+	Console.WriteLn("[LSFG step3w] generated-frame swap chain %u created: images=%u extra=%u %ux%u "
 					"(layer hidden).",
-		m_gen_swap_chain->GetImageCount(), m_gen_swap_chain->GetExtraAcquirableImages(),
-		m_gen_swap_chain->GetImageWidth(), m_gen_swap_chain->GetImageHeight());
+		index, gen_swap_chain->GetImageCount(), gen_swap_chain->GetExtraAcquirableImages(),
+		gen_swap_chain->GetImageWidth(), gen_swap_chain->GetImageHeight());
 	return true;
 #else
 	// No generated-frame view off Apple platforms; single chain.
@@ -4094,10 +4119,13 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 	// present mode under the same drain above (its requested image
 	// count rides along on the chain). A missing one is created by
 	// EnsureGenSwapChain in UpdateFrameGeneration, right after this.
-	if (m_gen_swap_chain && !m_gen_swap_chain->RebuildSwapChain(present_mode))
+	for (auto& gen_chain : m_gen_swap_chains)
 	{
-		Console.Error("[LSFG step3w] failed to rebuild the generated-frame swap chain; dropping it.");
-		m_gen_swap_chain.reset();
+		if (gen_chain && !gen_chain->RebuildSwapChain(present_mode))
+		{
+			Console.Error("[LSFG step3w] failed to rebuild a generated-frame swap chain; dropping it.");
+			gen_chain.reset();
+		}
 	}
 
 	m_window_info = m_swap_chain->GetWindowInfo();

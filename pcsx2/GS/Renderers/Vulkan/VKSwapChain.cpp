@@ -61,13 +61,13 @@ namespace
 } // namespace
 
 VKSwapChain::VKSwapChain(const WindowInfo& wi, VkSurfaceKHR surface, VkPresentModeKHR present_mode,
-	std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count, bool use_gen_metal_layer)
+	std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count, int gen_layer_index)
 	: m_window_info(wi)
 	, m_surface(surface)
 	, m_present_mode(present_mode)
 	, m_exclusive_fullscreen_control(exclusive_fullscreen_control)
 	, m_requested_image_count(requested_image_count)
-	, m_use_gen_metal_layer(use_gen_metal_layer)
+	, m_gen_layer_index(gen_layer_index)
 {
 }
 
@@ -363,11 +363,11 @@ static bool PresentQueueSupportsSurface(VkSurfaceKHR surface)
 
 std::unique_ptr<VKSwapChain> VKSwapChain::Create(const WindowInfo& wi, VkSurfaceKHR surface,
 	VkPresentModeKHR present_mode, std::optional<bool> exclusive_fullscreen_control, u32 requested_image_count,
-	bool use_gen_metal_layer)
+	int gen_layer_index)
 {
 	std::unique_ptr<VKSwapChain> swap_chain = std::unique_ptr<VKSwapChain>(
 		new VKSwapChain(wi, surface, present_mode, exclusive_fullscreen_control, requested_image_count,
-			use_gen_metal_layer));
+			gen_layer_index));
 	if (!PresentQueueSupportsSurface(surface) || !swap_chain->CreateSwapChain())
 		return nullptr;
 
@@ -767,7 +767,8 @@ bool VKSwapChain::CreateSwapChain()
 		// otherwise fetch the game view's layer from window_handle and
 		// both chains would present into one pool, silently undoing
 		// the split.
-		if (m_use_gen_metal_layer && !CocoaTools::CreateGenMetalLayer(&m_window_info))
+		if (m_gen_layer_index >= 0 &&
+			!CocoaTools::CreateGenMetalLayer(&m_window_info, static_cast<unsigned>(m_gen_layer_index)))
 			return false;
 #endif
 		m_surface = CreateVulkanSurface(
@@ -1328,10 +1329,10 @@ bool VKSwapChain::RecreateSurface(const WindowInfo& new_wi)
 	// (when set) is the game view's layer. The generated-frame chain
 	// takes only the size/scale/window from it and re-acquires its own
 	// layer; see the matching note in CreateSwapChain.
-	if (m_use_gen_metal_layer)
+	if (m_gen_layer_index >= 0)
 	{
 		m_window_info.surface_handle = nullptr;
-		if (!CocoaTools::CreateGenMetalLayer(&m_window_info))
+		if (!CocoaTools::CreateGenMetalLayer(&m_window_info, static_cast<unsigned>(m_gen_layer_index)))
 			return false;
 	}
 #endif

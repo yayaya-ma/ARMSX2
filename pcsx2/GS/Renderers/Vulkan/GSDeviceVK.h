@@ -689,7 +689,12 @@ private:
 	// whenever frame generation is off, unavailable, above x2, or the
 	// second layer/chain could not be created — GSLsfg then presents
 	// generated frames through m_swap_chain as before.
-	std::unique_ptr<VKSwapChain> m_gen_swap_chain;
+	// N-layer slice 1: an array by generated-layer index, sized for
+	// the multiplier cap (4 -> 3 generated layers). Only index 0 is
+	// ever created so far; the rest stay null and every path below
+	// loops the array, so x2 behaviour is unchanged.
+	static constexpr size_t MAX_GEN_SWAP_CHAINS = 3;
+	std::array<std::unique_ptr<VKSwapChain>, MAX_GEN_SWAP_CHAINS> m_gen_swap_chains;
 	bool m_resize_requested = false;
 	bool m_is_presenting = false;
 
@@ -935,13 +940,14 @@ private:
 	void UpdateFrameGeneration();
 	bool RebuildSwapChainForFrameGeneration();
 
-	/// Step 3w: create the generated-frame swap chain if it is missing
-	/// or its geometry no longer matches the main chain's, destroying a
-	/// mismatched one first (after waiting for the generation job and
-	/// draining the presenter, whose queued jobs carry its handle).
-	/// Returns whether a usable chain exists afterwards; false is not
-	/// fatal — frame generation falls back to the main chain.
-	bool EnsureGenSwapChain();
+	/// Step 3w: create generated-frame swap chain index if it is
+	/// missing or its geometry no longer matches the main chain's,
+	/// destroying a mismatched one first (after waiting for the
+	/// generation job and draining the presenter, whose queued jobs
+	/// carry its handle). Returns whether a usable chain exists
+	/// afterwards; false is not fatal — frame generation falls back
+	/// to the main chain. N-layer slice 1: only index 0 is requested.
+	bool EnsureGenSwapChain(unsigned index = 0);
 
 	void DestroyResources();
 

@@ -13,4 +13,12 @@
 /// contentsScale and drawableSize. Created with the game view; never nil
 /// after init.
 - (UIView *)armsx2GenView;
+/// N-layer slice 1: the generated-frame view for layer index (0 is
+/// the step 3w view above). Views are created on demand up to the
+/// requested index and stacked in index order above the game view;
+/// only index 0 is requested so far (x2), so no extra view exists
+/// until a later slice asks for one. Same guarantees as
+/// armsx2GenView: hidden until the display toggle shows it, never
+/// takes touches, tracks bounds/contentsScale/drawableSize.
+- (UIView *)armsx2GenViewAtIndex:(NSUInteger)index;
 @end

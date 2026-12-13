@@ -47,23 +47,27 @@ bool CocoaTools::CreateMetalLayer(WindowInfo* wi)
 	return true;
 }
 
-bool CocoaTools::CreateGenMetalLayer(WindowInfo* wi)
+bool CocoaTools::CreateGenMetalLayer(WindowInfo* wi, unsigned index)
 {
-	// LSFG step 3w: macOS has no generated-frame view (the two-layer split
-	// is an iOS drawable-pool workaround), so there is no second layer to
-	// hand out and the caller falls back to the single swap chain.
+	// LSFG step 3w: macOS has no generated-frame view (the layer split
+	// is an iOS drawable-pool workaround), so there is no generated
+	// layer to hand out and the caller falls back to the single swap
+	// chain, whatever index was asked for.
 	(void)wi;
+	(void)index;
 	return false;
 }
 
-void CocoaTools::SetGenLayerDisplayToggleEnabled(bool enabled)
+void CocoaTools::SetGenLayerDisplayToggleEnabled(bool enabled, unsigned gen_layer_count)
 {
 	// LSFG step 3z: no generated-frame view on macOS, nothing to toggle.
 	(void)enabled;
+	(void)gen_layer_count;
 }
 
-void CocoaTools::NoteGenFramePresented()
+void CocoaTools::NoteGenFramePresented(unsigned index)
 {
+	(void)index;
 	// LSFG step 3z: see SetGenLayerDisplayToggleEnabled.
 }
 
